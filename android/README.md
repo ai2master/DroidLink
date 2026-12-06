@@ -133,6 +133,7 @@ adb pull /data/local/tmp/.droidlink_calllogs.json
 # 导出变化摘要 / Export change summary
 adb shell am broadcast -a com.droidlink.EXPORT_CHANGES \
   --es output_path '/data/local/tmp/.droidlink_changes.json' \
+  --el since 0 \
   -n com.droidlink.companion/.data.DataExportReceiver
 adb pull /data/local/tmp/.droidlink_changes.json
 ```

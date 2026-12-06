@@ -234,6 +234,18 @@ pub async fn get_version_detail(version_id: String, state: State<'_, AppState>) 
     Ok(serde_json::to_value(&detail).unwrap())
 }
 
+fn restore_str<'a>(data: &'a Value, key: &str) -> Result<&'a str, String> {
+    data.get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("Snapshot missing field: {}", key))
+}
+
+fn restore_i64(data: &Value, key: &str) -> Result<i64, String> {
+    data.get(key)
+        .and_then(Value::as_i64)
+        .ok_or_else(|| format!("Snapshot missing field: {}", key))
+}
+
 /// 恢复版本：创建新版本记录（不删除旧版本），并将数据写回数据库
 /// Restore version: creates a NEW version record (old versions are never deleted),
 /// and applies the restored data back to the database
@@ -244,6 +256,8 @@ pub async fn restore_version(version_id: String, state: State<'_, AppState>) -> 
     let record = &detail.record;
     let data_type = &record.data_type;
     let device_serial = &record.device_serial;
+    let item_id = record.item_id.as_deref()
+        .ok_or_else(|| "Cannot restore a bulk version without an item id".to_string())?;
 
     // 2. Determine data to restore (before for deletes, after for others)
     let restore_data = state.version_manager.restore_version(&version_id).map_err(|e| e.to_string())?;
@@ -277,42 +291,49 @@ pub async fn restore_version(version_id: String, state: State<'_, AppState>) -> 
     // 4. Apply restored data back to database
     match data_type.as_str() {
         "contacts" => {
-            let display_name = restore_data["display_name"].as_str().unwrap_or("");
-            let phone_numbers = restore_data["phone_numbers"].as_str().unwrap_or("[]");
-            let emails = restore_data["emails"].as_str().unwrap_or("[]");
-            let organization = restore_data["organization"].as_str().unwrap_or("");
-            let raw_data = restore_data["raw_data"].as_str().unwrap_or("{}");
-            let hash = restore_data["hash"].as_str().unwrap_or("");
-            let contact_id = record.item_id.as_deref().unwrap_or("");
-            state.db.upsert_contact(device_serial, contact_id, display_name, phone_numbers, emails, organization, raw_data, hash)
-                .map_err(|e| e.to_string())?;
+            let display_name = restore_str(&restore_data, "displayName")?;
+            let phone_numbers = restore_str(&restore_data, "phoneNumbers")?;
+            let emails = restore_str(&restore_data, "emails")?;
+            let organization = restore_data.get("organization").and_then(Value::as_str).unwrap_or("");
+            let photo_uri = restore_data.get("photoUri").and_then(Value::as_str).unwrap_or("");
+            let raw_data = restore_str(&restore_data, "rawData")?;
+            let hash = restore_str(&restore_data, "hash")?;
+            state.db.upsert_contact(
+                device_serial,
+                item_id,
+                display_name,
+                phone_numbers,
+                emails,
+                organization,
+                photo_uri,
+                raw_data,
+                hash,
+            ).map_err(|e| e.to_string())?;
         }
         "messages" => {
-            let message_id = record.item_id.as_deref().unwrap_or("");
-            let thread_id = restore_data["thread_id"].as_str().unwrap_or("");
-            let address = restore_data["address"].as_str().unwrap_or("");
-            let contact_name = restore_data["contact_name"].as_str().unwrap_or("");
-            let body = restore_data["body"].as_str().unwrap_or("");
-            let date = restore_data["date"].as_str().unwrap_or("");
-            let date_sent = restore_data["date_sent"].as_str().unwrap_or("");
-            let msg_type = restore_data["msg_type"].as_i64().unwrap_or(0) as i32;
-            let read = restore_data["read"].as_i64().unwrap_or(0) as i32;
-            let hash = restore_data["hash"].as_str().unwrap_or("");
-            state.db.upsert_message(device_serial, message_id, thread_id, address, contact_name, body, date, date_sent, msg_type, read, hash)
+            let thread_id = restore_str(&restore_data, "threadId")?;
+            let address = restore_str(&restore_data, "address")?;
+            let contact_name = restore_str(&restore_data, "contactName")?;
+            let body = restore_str(&restore_data, "body")?;
+            let date = restore_str(&restore_data, "date")?;
+            let date_sent = restore_str(&restore_data, "dateSent")?;
+            let msg_type = restore_i64(&restore_data, "msgType")? as i32;
+            let read = restore_i64(&restore_data, "read")? as i32;
+            let hash = restore_str(&restore_data, "hash")?;
+            state.db.upsert_message(device_serial, item_id, thread_id, address, contact_name, body, date, date_sent, msg_type, read, hash)
                 .map_err(|e| e.to_string())?;
         }
         "call_logs" => {
-            let call_id = record.item_id.as_deref().unwrap_or("");
-            let number = restore_data["number"].as_str().unwrap_or("");
-            let contact_name = restore_data["contact_name"].as_str().unwrap_or("");
-            let call_type = restore_data["call_type"].as_i64().unwrap_or(0) as i32;
-            let date = restore_data["date"].as_str().unwrap_or("");
-            let duration = restore_data["duration"].as_i64().unwrap_or(0);
-            let hash = restore_data["hash"].as_str().unwrap_or("");
-            state.db.upsert_call_log(device_serial, call_id, number, contact_name, call_type, date, duration, hash)
+            let number = restore_str(&restore_data, "number")?;
+            let contact_name = restore_str(&restore_data, "contactName")?;
+            let call_type = restore_i64(&restore_data, "callType")? as i32;
+            let date = restore_str(&restore_data, "date")?;
+            let duration = restore_i64(&restore_data, "duration")?;
+            let hash = restore_str(&restore_data, "hash")?;
+            state.db.upsert_call_log(device_serial, item_id, number, contact_name, call_type, date, duration, hash)
                 .map_err(|e| e.to_string())?;
         }
-        _ => {}
+        other => return Err(format!("Unsupported data type for restore: {}", other)),
     }
 
     // 5. Create a NEW version entry for the restore action (immutable history)
@@ -373,7 +394,18 @@ pub async fn compare_versions(version_id_a: String, version_id_b: String, state:
 
 #[tauri::command]
 pub async fn delete_old_versions(before_date: String, state: State<'_, AppState>) -> Result<usize, String> {
-    state.db.delete_versions_before(&before_date).map_err(|e| e.to_string())
+    let old_versions = state.db.get_versions_before(&before_date).map_err(|e| e.to_string())?;
+    let deleted = state.db.delete_versions_before(&before_date).map_err(|e| e.to_string())?;
+    for version in &old_versions {
+        if let Some(path) = &version.snapshot_path {
+            match std::fs::remove_file(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => log::warn!("Failed to delete snapshot {}: {}", path, e),
+            }
+        }
+    }
+    Ok(deleted)
 }
 
 // ========== File Manager Commands ==========
@@ -532,6 +564,7 @@ pub async fn add_folder_sync_pair(pair: Value, state: State<'_, AppState>) -> Re
         local_path: pair["localPath"].as_str().unwrap_or("").to_string(),
         remote_path: pair["remotePath"].as_str().unwrap_or("").to_string(),
         direction: pair["direction"].as_str().unwrap_or("bidirectional").to_string(),
+        conflict_policy: pair["conflictPolicy"].as_str().unwrap_or("keep_both").to_string(),
         enabled: true,
         last_synced: None,
         created_at: chrono::Utc::now().to_rfc3339(),
@@ -1088,22 +1121,33 @@ fn get_device_protocol_version(serial: &str) -> Option<u32> {
     // Use a different temp file than other export operations to avoid file conflicts
     let tmp_path = "/data/local/tmp/.droidlink_proto_check.json";
 
-    // 合并为单条 ADB shell 命令：发送 broadcast → 读取结果 → 清理文件
-    // Combine into single ADB shell command: send broadcast → read result → cleanup
-    let cmd = format!(
+    // The app UID cannot create files in /data/local/tmp; create it as shell first.
+    let _ = adb::shell(serial, &format!(
+        "echo -n '__DROIDLINK_PENDING__' > '{}' && chmod 666 '{}'",
+        tmp_path, tmp_path
+    ));
+    // Only the protocol version is needed here. Use Long.MAX_VALUE as the
+    // change cursor so the companion skips the expensive per-type queries.
+    let _ = adb::shell(serial, &format!(
         "am broadcast -a com.droidlink.EXPORT_CHANGES --es output_path '{}' \
-         -n com.droidlink.companion/.data.DataExportReceiver 2>/dev/null && \
-         cat '{}' 2>/dev/null && rm -f '{}'",
-        tmp_path, tmp_path, tmp_path
-    );
-    if let Ok(output) = adb::shell(serial, &cmd) {
-        // ADB shell 输出可能包含 broadcast 命令本身的输出 (如 "Broadcasting: Intent...")
-        // 需要找到 JSON 开始位置 '{' 再解析
-        // ADB shell output may contain broadcast command output (e.g. "Broadcasting: Intent...")
-        // Need to find JSON start position '{' before parsing
-        if let Some(json_start) = output.find('{') {
+         --el since 9223372036854775807 \
+         -n com.droidlink.companion/.data.DataExportReceiver 2>/dev/null",
+        tmp_path
+    ));
+
+    std::thread::sleep(std::time::Duration::from_millis(300));
+
+    let output = adb::shell(serial, &format!("cat '{}' 2>/dev/null", tmp_path));
+    let _ = adb::shell(serial, &format!("rm -f '{}' 2>/dev/null", tmp_path));
+
+    if let Ok(output) = output {
+        // `am broadcast` may prepend status text containing braces, so try each
+        // object start until one parses as the companion's JSON response.
+        for (json_start, _) in output.match_indices('{') {
             if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&output[json_start..]) {
-                return parsed.get("protocolVersion").and_then(|v| v.as_u64()).map(|v| v as u32);
+                if let Some(version) = parsed.get("protocolVersion").and_then(|v| v.as_u64()) {
+                    return Some(version as u32);
+                }
             }
         }
     }
@@ -1302,40 +1346,66 @@ pub async fn change_data_path(new_path: String, state: State<'_, AppState>) -> R
     // Create destination directory
     std::fs::create_dir_all(&new_path).map_err(|e| format!("Failed to create directory: {}", e))?;
 
+    // Refuse to copy the data directory into itself, which would recurse forever.
+    let current_canonical = std::fs::canonicalize(&current_path)
+        .map_err(|e| format!("Failed to resolve current data path: {}", e))?;
+    let new_canonical = std::fs::canonicalize(&new_path)
+        .map_err(|e| format!("Failed to resolve new data path: {}", e))?;
+    if new_canonical.starts_with(&current_canonical) {
+        return Err("New data path must not be inside the current data directory".to_string());
+    }
+
+    // Flush the WAL so the copied database is self-contained.
+    state.db.checkpoint().map_err(|e| format!("Failed to checkpoint database: {}", e))?;
+
     // Copy all files from current data dir to new dir
     let mut copied = 0u64;
     let mut errors = Vec::new();
     fn copy_recursive(src: &std::path::Path, dst: &std::path::Path, copied: &mut u64, errors: &mut Vec<String>) {
-        if let Ok(entries) = std::fs::read_dir(src) {
-            for entry in entries.flatten() {
-                let src_path = entry.path();
-                let file_name = entry.file_name();
-                let dst_path = dst.join(&file_name);
-                if src_path.is_dir() {
-                    if let Err(e) = std::fs::create_dir_all(&dst_path) {
-                        errors.push(format!("{}: {}", dst_path.display(), e));
-                        continue;
-                    }
-                    copy_recursive(&src_path, &dst_path, copied, errors);
-                } else {
-                    match std::fs::copy(&src_path, &dst_path) {
-                        Ok(bytes) => *copied += bytes,
-                        Err(e) => errors.push(format!("{}: {}", src_path.display(), e)),
-                    }
+        let entries = match std::fs::read_dir(src) {
+            Ok(entries) => entries,
+            Err(e) => {
+                errors.push(format!("{}: {}", src.display(), e));
+                return;
+            }
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    errors.push(format!("{}: {}", src.display(), e));
+                    continue;
+                }
+            };
+            let src_path = entry.path();
+            let file_name = entry.file_name();
+            let dst_path = dst.join(&file_name);
+            if src_path.is_dir() {
+                if let Err(e) = std::fs::create_dir_all(&dst_path) {
+                    errors.push(format!("{}: {}", dst_path.display(), e));
+                    continue;
+                }
+                copy_recursive(&src_path, &dst_path, copied, errors);
+            } else {
+                match std::fs::copy(&src_path, &dst_path) {
+                    Ok(bytes) => *copied += bytes,
+                    Err(e) => errors.push(format!("{}: {}", src_path.display(), e)),
                 }
             }
         }
     }
     copy_recursive(&current_path, new_path_obj, &mut copied, &mut errors);
 
-    // Save the new data path to settings (will take effect after restart)
-    state.db.set_setting("custom_data_path", &new_path).map_err(|e| e.to_string())?;
+    // Only switch the active data path after a fully successful copy.
+    if errors.is_empty() {
+        state.db.set_setting("custom_data_path", &new_path).map_err(|e| e.to_string())?;
+    }
 
     Ok(serde_json::json!({
         "success": errors.is_empty(),
         "bytesCopied": copied,
         "errors": errors,
-        "needsRestart": true,
+        "needsRestart": errors.is_empty(),
     }))
 }
 

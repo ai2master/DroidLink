@@ -66,8 +66,7 @@ class ContactProvider(private val context: Context) {
         val projection = arrayOf(
             ContactsContract.Contacts._ID,
             ContactsContract.Contacts.DISPLAY_NAME_PRIMARY,
-            ContactsContract.Contacts.PHOTO_URI,
-            ContactsContract.Contacts.CONTACT_LAST_UPDATED_TIMESTAMP
+            ContactsContract.Contacts.PHOTO_URI
         )
 
         var cursor: Cursor? = null
@@ -84,15 +83,13 @@ class ContactProvider(private val context: Context) {
                 val idIndex = it.getColumnIndex(ContactsContract.Contacts._ID)
                 val nameIndex = it.getColumnIndex(ContactsContract.Contacts.DISPLAY_NAME_PRIMARY)
                 val photoIndex = it.getColumnIndex(ContactsContract.Contacts.PHOTO_URI)
-                val timestampIndex = it.getColumnIndex(ContactsContract.Contacts.CONTACT_LAST_UPDATED_TIMESTAMP)
 
                 while (it.moveToNext()) {
                     val id = it.getString(idIndex) ?: continue
                     val name = it.getString(nameIndex) ?: "未命名"
                     val photoUri = it.getString(photoIndex)
-                    val timestamp = if (timestampIndex >= 0) it.getLong(timestampIndex) else 0L
 
-                    contacts[id] = ContactBuilder(id, name, photoUri, timestamp)
+                    contacts[id] = ContactBuilder(id, name, photoUri)
                 }
             }
         } catch (e: Exception) {
@@ -106,8 +103,7 @@ class ContactProvider(private val context: Context) {
         val projection = arrayOf(
             ContactsContract.Contacts._ID,
             ContactsContract.Contacts.DISPLAY_NAME_PRIMARY,
-            ContactsContract.Contacts.PHOTO_URI,
-            ContactsContract.Contacts.CONTACT_LAST_UPDATED_TIMESTAMP
+            ContactsContract.Contacts.PHOTO_URI
         )
 
         val selection = "${ContactsContract.Contacts.CONTACT_LAST_UPDATED_TIMESTAMP} > ?"
@@ -127,15 +123,13 @@ class ContactProvider(private val context: Context) {
                 val idIndex = it.getColumnIndex(ContactsContract.Contacts._ID)
                 val nameIndex = it.getColumnIndex(ContactsContract.Contacts.DISPLAY_NAME_PRIMARY)
                 val photoIndex = it.getColumnIndex(ContactsContract.Contacts.PHOTO_URI)
-                val timestampIndex = it.getColumnIndex(ContactsContract.Contacts.CONTACT_LAST_UPDATED_TIMESTAMP)
 
                 while (it.moveToNext()) {
                     val id = it.getString(idIndex) ?: continue
                     val name = it.getString(nameIndex) ?: "未命名"
                     val photoUri = it.getString(photoIndex)
-                    val ts = if (timestampIndex >= 0) it.getLong(timestampIndex) else 0L
 
-                    contacts[id] = ContactBuilder(id, name, photoUri, ts)
+                    contacts[id] = ContactBuilder(id, name, photoUri)
                 }
             }
         } catch (e: Exception) {
@@ -253,8 +247,7 @@ class ContactProvider(private val context: Context) {
     private class ContactBuilder(
         private val id: String,
         private val displayName: String,
-        private val photoUri: String?,
-        private val timestamp: Long
+        private val photoUri: String?
     ) {
         private val phoneNumbers = mutableListOf<String>()
         private val emails = mutableListOf<String>()
@@ -273,7 +266,7 @@ class ContactProvider(private val context: Context) {
         }
 
         fun build(): Contact {
-            val hashString = "$id|$displayName|${phoneNumbers.joinToString(",")}|${emails.joinToString(",")}|$organization|$timestamp"
+            val hashString = "$id|$displayName|${phoneNumbers.joinToString(",")}|${emails.joinToString(",")}|${organization ?: ""}"
             val bytes = MessageDigest.getInstance("MD5").digest(hashString.toByteArray())
             val hash = bytes.joinToString("") { "%02x".format(it) }
 

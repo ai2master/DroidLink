@@ -128,13 +128,24 @@ For production release, you need to sign the APK:
      -alias droidlink -keyalg RSA -keysize 2048 -validity 10000
    ```
 
-2. **Create `keystore.properties` file**
+2. **Create `keystore.properties` file** (never commit it)
    ```properties
    storePassword=your_store_password
    keyPassword=your_key_password
    keyAlias=droidlink
-   storeFile=../droidlink-release.keystore
+   storeFile=droidlink-release.keystore
    ```
+
+   `android/keystore.properties` is git-ignored. The build also accepts the
+   same keys as environment variables. CI reads `ANDROID_KEYSTORE_BASE64`,
+   `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, and
+   `ANDROID_KEY_PASSWORD`. If no key is configured, Gradle falls back to the
+   debug key so local/CI builds still run; do not publish such builds.
+
+   > **Upgrading from an older release:** builds signed with a different key
+   > cannot update an installed Companion in place. Uninstall the old app first
+   > and install the new APK. The previously committed signing key must be
+   > treated as compromised and must not be reused.
 
 3. **Build signed release APK**
    ```bash

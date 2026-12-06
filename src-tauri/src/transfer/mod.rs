@@ -6,7 +6,7 @@ use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Watcher};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -56,6 +56,8 @@ pub enum FolderSyncError {
     IntegrityError { expected: String, actual: String },
     #[error("Transfer interrupted: {0}")]
     TransferInterrupted(String),
+    #[error("Folder sync completed with errors: {0}")]
+    PartialFailure(String),
 }
 
 pub type Result<T> = std::result::Result<T, FolderSyncError>;
@@ -112,7 +114,7 @@ impl Default for ConflictPolicy {
 }
 
 impl ConflictPolicy {
-    pub fn from_str(s: &str) -> Self {
+    pub fn from_name(s: &str) -> Self {
         match s {
             "local_wins" => Self::LocalWins,
             "remote_wins" => Self::RemoteWins,
@@ -341,6 +343,7 @@ impl FolderSync {
 
     /// Verified push: push file to temp path on device, verify MD5, then atomic rename.
     /// Returns Ok(()) on success, records result in transfer journal.
+    #[allow(clippy::too_many_arguments)]
     fn verified_push(
         &self, serial: &str, local_path: &str, remote_path: &str,
         pair_id: &str, relative_path: &str, file_size: u64,
@@ -425,6 +428,7 @@ impl FolderSync {
     }
 
     /// Verified pull: get remote MD5, pull to local temp, verify local MD5, atomic rename.
+    #[allow(clippy::too_many_arguments)]
     fn verified_pull(
         &self, serial: &str, remote_path: &str, local_path: &str,
         pair_id: &str, relative_path: &str, file_size: u64,
@@ -762,8 +766,14 @@ impl FolderSync {
                 if let (Some(local), Some(remote)) = (&change.local_path, &change.remote_path) {
                     let ts = chrono::Utc::now().format("%Y%m%d_%H%M%S");
                     let conflict_path = PathBuf::from(format!("{}.sync-conflict-{}", local.display(), ts));
-                    if let Some(p) = conflict_path.parent() { let _ = std::fs::create_dir_all(p); }
-                    let _ = adb::pull(serial, remote, conflict_path.to_str().unwrap_or(""));
+                    if let Some(p) = conflict_path.parent() {
+                        std::fs::create_dir_all(p)?;
+                    }
+                    adb::pull(serial, remote, conflict_path.to_str().unwrap_or(""))
+                        .map_err(|e| FolderSyncError::AdbError(format!(
+                            "failed to preserve remote conflict copy: {}",
+                            e
+                        )))?;
                 }
                 Ok(Some(ChangeAction::PushModified))
             }
@@ -819,8 +829,7 @@ impl FolderSync {
         let mut result = SyncResult::default();
         let mut current = 0u64;
 
-        let conflict_str = self.db.get_setting("conflict_policy").unwrap_or(None).unwrap_or_else(|| "keep_both".to_string());
-        let conflict_policy = ConflictPolicy::from_str(&conflict_str);
+        let conflict_policy = ConflictPolicy::from_name(&pair.conflict_policy);
 
         // 安全控制：检查是否禁止推送到设备
         // Safety control: check if push to device is blocked
@@ -932,6 +941,9 @@ impl FolderSync {
             pair_id, result.pushed, result.pulled, result.conflicts, result.speed_mbps, result.duration_ms);
 
         self.emit_event(FolderSyncEvent::Completed { pair_id: pair_id.to_string(), result: result.clone() });
+        if !result.errors.is_empty() {
+            return Err(FolderSyncError::PartialFailure(result.errors.join("; ")));
+        }
         Ok(result)
     }
 
@@ -1018,10 +1030,10 @@ impl FolderSync {
         let _ = adb::shell(serial, &format!("mkdir -p '{}' && touch '{}'", MARKER_DIR, marker));
     }
 
-    /// Quick check: has anything changed on Android since last sync?
-    /// Uses `find -newer <marker>` — single lightweight ADB command.
-    /// Returns true if changes detected or marker doesn't exist (first run).
-    fn has_remote_changes(serial: &str, pair_id: &str, remote_path: &str) -> bool {
+    /// Check whether anything changed on Android since the last sync.
+    /// `find -newer` catches modifications; an index comparison catches deletions.
+    /// Returns true if changes are detected or the marker does not exist (first run).
+    fn has_remote_changes(&self, serial: &str, pair_id: &str, remote_path: &str, local_path: &str) -> bool {
         let marker = format!("{}/{}_{}", MARKER_DIR, MARKER_PREFIX, pair_id);
         // Check if marker exists first
         let marker_exists = adb::shell(serial, &format!("test -f '{}' && echo y", marker))
@@ -1039,17 +1051,49 @@ impl FolderSync {
             "find '{}' -newer '{}' -type f 2>/dev/null | head -1",
             safe_path, marker
         );
-        match adb::shell(serial, &cmd) {
-            Ok(output) => !output.trim().is_empty(),
-            Err(_) => true, // On error, assume changes
+        if let Ok(output) = adb::shell(serial, &cmd) {
+            if !output.trim().is_empty() {
+                return true;
+            }
+        } else {
+            return true;
         }
+
+        // find -newer cannot detect remote deletions. Compare the remote
+        // file set and metadata against the last synchronized index.
+        let ignore = IgnorePatterns::load_from_file(Path::new(local_path));
+        let remote = match Self::scan_remote_directory(serial, remote_path, &ignore) {
+            Ok(files) => files,
+            Err(_) => return true,
+        };
+        let index = match self.db.get_folder_sync_index(pair_id) {
+            Ok(entries) => entries,
+            Err(_) => return true,
+        };
+        let indexed: HashMap<String, FolderSyncEntry> = index.into_iter()
+            .filter(|e| e.status != "deleted")
+            .map(|e| (e.relative_path.clone(), e))
+            .collect();
+        let indexed_paths: HashSet<&str> = indexed.keys().map(String::as_str).collect();
+        let remote_paths: HashSet<&str> = remote.keys().map(String::as_str).collect();
+        if indexed_paths != remote_paths {
+            return true;
+        }
+        remote.iter().any(|(rel, r)| {
+            indexed.get(rel).map_or(true, |entry| {
+                let stored_mod = entry.remote_modified.as_ref()
+                    .and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                let stored_size = entry.remote_size.unwrap_or(0) as u64;
+                r.modified != stored_mod || r.size != stored_size
+            })
+        })
     }
 
     /// Start auto-sync polling for all enabled folder sync pairs of a device.
-    /// Uses lightweight change detection:
-    /// - PC side: `notify` watcher (inotify/FSEvents) sets dirty flag per pair
-    /// - Android side: `find -newer <marker>` quick check (1 ADB command)
-    /// Only does full scan + sync when changes are detected.
+    /// Uses change detection before a full sync:
+    /// - PC side: `notify` watcher (inotify/FSEvents) sets a dirty flag per pair
+    /// - Android side: `find -newer` plus an index comparison for deletions
+    /// Only does the full scan + sync when changes are detected.
     pub fn start_auto_sync(&self, serial: &str) {
         use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1116,8 +1160,9 @@ impl FolderSync {
                         match RecommendedWatcher::new(
                             move |res: notify::Result<Event>| {
                                 if let Ok(e) = res {
-                                    // Only mark dirty for actual file changes
-                                    if e.paths.iter().any(|p| p.is_file()) {
+                                    // Mark dirty for file changes and deletions. Checking
+                                    // is_file() would miss a path that no longer exists.
+                                    if !e.paths.is_empty() {
                                         flag_for_watcher.store(true, Ordering::Relaxed);
                                     }
                                 }
@@ -1136,10 +1181,18 @@ impl FolderSync {
                         }
                     }
 
-                    // === Lightweight change detection ===
+                    // Full sync engine is also used for remote change detection.
+                    let fs = FolderSync {
+                        db: db.clone(),
+                        active_watches: Arc::new(Mutex::new(HashMap::new())),
+                        active_auto_syncs: Arc::new(Mutex::new(HashMap::new())),
+                        event_tx: event_tx.clone(),
+                    };
+
+                    // === Change detection ===
                     let pc_dirty = dirty_flag.load(Ordering::Relaxed);
-                    let android_dirty = FolderSync::has_remote_changes(
-                        &serial_owned, &pair.id, &pair.remote_path,
+                    let android_dirty = fs.has_remote_changes(
+                        &serial_owned, &pair.id, &pair.remote_path, &pair.local_path,
                     );
 
                     if !pc_dirty && !android_dirty {
@@ -1151,13 +1204,6 @@ impl FolderSync {
                         pair.id, pc_dirty, android_dirty
                     );
 
-                    // Full sync
-                    let fs = FolderSync {
-                        db: db.clone(),
-                        active_watches: Arc::new(Mutex::new(HashMap::new())),
-                        active_auto_syncs: Arc::new(Mutex::new(HashMap::new())),
-                        event_tx: event_tx.clone(),
-                    };
                     match fs.sync_pair(&serial_owned, &pair.id) {
                         Ok(result) => {
                             info!(
@@ -1165,9 +1211,10 @@ impl FolderSync {
                                 pair.id, result.pushed, result.pulled,
                                 result.deleted_local + result.deleted_remote
                             );
-                            // Reset dirty flag and touch Android marker
-                            dirty_flag.store(false, Ordering::Relaxed);
-                            FolderSync::touch_remote_marker(&serial_owned, &pair.id);
+                            if result.errors.is_empty() {
+                                dirty_flag.store(false, Ordering::Relaxed);
+                                FolderSync::touch_remote_marker(&serial_owned, &pair.id);
+                            }
                         }
                         Err(e) => {
                             warn!("Folder auto-sync failed for pair {}: {}", pair.id, e);
@@ -1340,9 +1387,9 @@ mod tests {
 
     #[test]
     fn test_conflict_policy() {
-        assert_eq!(ConflictPolicy::from_str("local_wins"), ConflictPolicy::LocalWins);
-        assert_eq!(ConflictPolicy::from_str("newest_wins"), ConflictPolicy::NewestWins);
-        assert_eq!(ConflictPolicy::from_str("unknown"), ConflictPolicy::KeepBoth);
+        assert_eq!(ConflictPolicy::from_name("local_wins"), ConflictPolicy::LocalWins);
+        assert_eq!(ConflictPolicy::from_name("newest_wins"), ConflictPolicy::NewestWins);
+        assert_eq!(ConflictPolicy::from_name("unknown"), ConflictPolicy::KeepBoth);
     }
 
     #[test]
