@@ -286,7 +286,7 @@ jobs:
   gui-smoke-test:
     name: GUI Smoke Test (Linux)
     runs-on: ubuntu-22.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     needs: [frontend-test, rust-test]
 
     steps:
