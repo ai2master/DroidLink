@@ -113,6 +113,7 @@ impl VersionManager {
     ///
     /// # Returns
     /// The version ID (UUID) of the created version
+    #[allow(clippy::too_many_arguments)]
     pub fn create_version(
         &self,
         device_serial: &str,
@@ -283,6 +284,9 @@ impl VersionManager {
     /// # Returns
     /// Number of versions deleted
     pub fn cleanup_old_versions(&self) -> Result<usize> {
+        if self.retention_days == 0 {
+            return Ok(0);
+        }
         let cutoff_date = Utc::now()
             .checked_sub_signed(chrono::Duration::days(self.retention_days as i64))
             .ok_or_else(|| {
@@ -296,27 +300,29 @@ impl VersionManager {
         );
 
         // Get versions to delete (to clean up their snapshot files)
-        let old_versions = self.db.get_version_history("", None, i64::MAX)
+        let old_versions = self.db.get_versions_before(&cutoff_str)
+            .map_err(|e| VersionError::Database(e.to_string()))?;
+
+        // Delete database rows first. If this fails, the version records still
+        // point at valid snapshots; deleting files first would leave broken rows.
+        let db_deleted = self.db.delete_versions_before(&cutoff_str)
             .map_err(|e| VersionError::Database(e.to_string()))?;
 
         let mut deleted_count = 0;
         for version in old_versions {
-            if version.created_at < cutoff_str {
-                // Delete snapshot file if it exists
-                if let Some(ref snapshot_path) = version.snapshot_path {
-                    if let Err(e) = fs::remove_file(snapshot_path) {
-                        warn!("Failed to delete snapshot file {}: {}", snapshot_path, e);
-                    } else {
+            if let Some(ref snapshot_path) = version.snapshot_path {
+                match fs::remove_file(snapshot_path) {
+                    Ok(()) => {
+                        deleted_count += 1;
                         debug!("Deleted snapshot file: {}", snapshot_path);
                     }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        warn!("Failed to delete snapshot file {}: {}", snapshot_path, e);
+                    }
                 }
-                deleted_count += 1;
             }
         }
-
-        // Delete version records from database
-        let db_deleted = self.db.delete_versions_before(&cutoff_str)
-            .map_err(|e| VersionError::Database(e.to_string()))?;
 
         info!(
             "Cleanup completed: {} snapshots deleted, {} database records deleted",
@@ -391,6 +397,7 @@ impl VersionManager {
     }
 
     /// Write a snapshot file to disk
+    #[allow(clippy::too_many_arguments)]
     fn write_snapshot(
         &self,
         version_id: &str,

@@ -94,6 +94,7 @@ pub struct FolderSyncPair {
     pub local_path: String,
     pub remote_path: String,
     pub direction: String,
+    pub conflict_policy: String,
     pub enabled: bool,
     pub last_synced: Option<String>,
     pub created_at: String,
@@ -178,6 +179,12 @@ impl Database {
 
     pub fn data_path(&self) -> &Path {
         &self.data_path
+    }
+
+    pub fn checkpoint(&self) -> DbResult<()> {
+        let conn = self.conn.lock();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        Ok(())
     }
 
     fn init_schema(&self) -> DbResult<()> {
@@ -266,6 +273,7 @@ impl Database {
                 local_path TEXT NOT NULL,
                 remote_path TEXT NOT NULL,
                 direction TEXT NOT NULL DEFAULT 'bidirectional',
+                conflict_policy TEXT NOT NULL DEFAULT 'keep_both',
                 enabled INTEGER DEFAULT 1,
                 last_synced TEXT,
                 created_at TEXT DEFAULT (datetime('now'))
@@ -340,6 +348,16 @@ impl Database {
                 ('scrcpy_custom_path', '');
             ",
         )?;
+
+        // Migrate databases created before per-pair conflict policies existed.
+        if let Err(e) = conn.execute(
+            "ALTER TABLE folder_sync_pairs ADD COLUMN conflict_policy TEXT NOT NULL DEFAULT 'keep_both'",
+            [],
+        ) {
+            if !e.to_string().contains("duplicate column name") {
+                return Err(e.into());
+            }
+        }
         Ok(())
     }
 
@@ -377,18 +395,19 @@ impl Database {
 
     // === Contact methods ===
 
+    #[allow(clippy::too_many_arguments)]
     pub fn upsert_contact(&self, serial: &str, contact_id: &str, display_name: &str, phone_numbers: &str,
-                          emails: &str, organization: &str, raw_data: &str, hash: &str) -> DbResult<()> {
+                          emails: &str, organization: &str, photo_uri: &str, raw_data: &str, hash: &str) -> DbResult<()> {
         let conn = self.conn.lock();
         conn.execute(
-            "INSERT INTO contacts (device_serial, contact_id, display_name, phone_numbers, emails, organization, raw_data, hash, last_synced, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, datetime('now'), datetime('now'))
+            "INSERT INTO contacts (device_serial, contact_id, display_name, phone_numbers, emails, organization, photo_uri, raw_data, hash, last_synced, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, datetime('now'), datetime('now'))
              ON CONFLICT(device_serial, contact_id) DO UPDATE SET
                display_name=excluded.display_name, phone_numbers=excluded.phone_numbers,
                emails=excluded.emails, organization=excluded.organization,
-               raw_data=excluded.raw_data, hash=excluded.hash,
+               photo_uri=excluded.photo_uri, raw_data=excluded.raw_data, hash=excluded.hash,
                last_synced=datetime('now'), updated_at=datetime('now')",
-            params![serial, contact_id, display_name, phone_numbers, emails, organization, raw_data, hash],
+            params![serial, contact_id, display_name, phone_numbers, emails, organization, photo_uri, raw_data, hash],
         )?;
         Ok(())
     }
@@ -428,6 +447,7 @@ impl Database {
 
     // === Message methods ===
 
+    #[allow(clippy::too_many_arguments)]
     pub fn upsert_message(&self, serial: &str, message_id: &str, thread_id: &str, address: &str,
                           contact_name: &str, body: &str, date: &str, date_sent: &str,
                           msg_type: i32, read: i32, hash: &str) -> DbResult<()> {
@@ -436,7 +456,11 @@ impl Database {
             "INSERT INTO messages (device_serial, message_id, thread_id, address, contact_name, body, date, date_sent, msg_type, read, hash, last_synced)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11, datetime('now'))
              ON CONFLICT(device_serial, message_id) DO UPDATE SET
-               contact_name=excluded.contact_name, read=excluded.read, hash=excluded.hash, last_synced=datetime('now')",
+               thread_id=excluded.thread_id, address=excluded.address,
+               contact_name=excluded.contact_name, body=excluded.body,
+               date=excluded.date, date_sent=excluded.date_sent,
+               msg_type=excluded.msg_type, read=excluded.read,
+               hash=excluded.hash, last_synced=datetime('now')",
             params![serial, message_id, thread_id, address, contact_name, body, date, date_sent, msg_type, read, hash],
         )?;
         Ok(())
@@ -497,6 +521,7 @@ impl Database {
 
     // === Call Log methods ===
 
+    #[allow(clippy::too_many_arguments)]
     pub fn upsert_call_log(&self, serial: &str, call_id: &str, number: &str, contact_name: &str,
                            call_type: i32, date: &str, duration: i64, hash: &str) -> DbResult<()> {
         let conn = self.conn.lock();
@@ -504,7 +529,10 @@ impl Database {
             "INSERT INTO call_logs (device_serial, call_id, number, contact_name, call_type, date, duration, hash, last_synced)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8, datetime('now'))
              ON CONFLICT(device_serial, call_id) DO UPDATE SET
-               contact_name=excluded.contact_name, hash=excluded.hash, last_synced=datetime('now')",
+               number=excluded.number, contact_name=excluded.contact_name,
+               call_type=excluded.call_type, date=excluded.date,
+               duration=excluded.duration, hash=excluded.hash,
+               last_synced=datetime('now')",
             params![serial, call_id, number, contact_name, call_type, date, duration, hash],
         )?;
         Ok(())
@@ -591,6 +619,22 @@ impl Database {
         Ok(rows.next().transpose()?)
     }
 
+    pub fn get_versions_before(&self, date: &str) -> DbResult<Vec<VersionRecord>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, device_serial, data_type, item_id, action, snapshot_path, data_before, data_after, source, description, created_at FROM versions WHERE created_at < ?1"
+        )?;
+        let rows = stmt.query_map(params![date], |row| {
+            Ok(VersionRecord {
+                id: row.get(0)?, device_serial: row.get(1)?, data_type: row.get(2)?,
+                item_id: row.get(3)?, action: row.get(4)?, snapshot_path: row.get(5)?,
+                data_before: row.get(6)?, data_after: row.get(7)?, source: row.get(8)?,
+                description: row.get(9)?, created_at: row.get(10)?,
+            })
+        })?.collect::<SqlResult<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     pub fn delete_versions_before(&self, date: &str) -> DbResult<usize> {
         let conn = self.conn.lock();
         let count = conn.execute("DELETE FROM versions WHERE created_at < ?1", params![date])?;
@@ -632,17 +676,18 @@ impl Database {
     pub fn get_folder_sync_pairs(&self, serial: Option<&str>) -> DbResult<Vec<FolderSyncPair>> {
         let conn = self.conn.lock();
         let (sql, p): (&str, Vec<Box<dyn rusqlite::types::ToSql>>) = if let Some(s) = serial {
-            ("SELECT id, device_serial, local_path, remote_path, direction, enabled, last_synced, created_at FROM folder_sync_pairs WHERE device_serial = ?1",
+            ("SELECT id, device_serial, local_path, remote_path, direction, conflict_policy, enabled, last_synced, created_at FROM folder_sync_pairs WHERE device_serial = ?1",
              vec![Box::new(s.to_string())])
         } else {
-            ("SELECT id, device_serial, local_path, remote_path, direction, enabled, last_synced, created_at FROM folder_sync_pairs", vec![])
+            ("SELECT id, device_serial, local_path, remote_path, direction, conflict_policy, enabled, last_synced, created_at FROM folder_sync_pairs", vec![])
         };
         let mut stmt = conn.prepare(sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(p.iter()), |row| {
             Ok(FolderSyncPair {
                 id: row.get(0)?, device_serial: row.get(1)?, local_path: row.get(2)?,
                 remote_path: row.get(3)?, direction: row.get(4)?,
-                enabled: row.get::<_, i32>(5)? != 0, last_synced: row.get(6)?, created_at: row.get(7)?,
+                conflict_policy: row.get(5)?, enabled: row.get::<_, i32>(6)? != 0,
+                last_synced: row.get(7)?, created_at: row.get(8)?,
             })
         })?.collect::<SqlResult<Vec<_>>>()?;
         Ok(rows)
@@ -651,8 +696,8 @@ impl Database {
     pub fn add_folder_sync_pair(&self, pair: &FolderSyncPair) -> DbResult<()> {
         let conn = self.conn.lock();
         conn.execute(
-            "INSERT INTO folder_sync_pairs (id, device_serial, local_path, remote_path, direction) VALUES (?1,?2,?3,?4,?5)",
-            params![pair.id, pair.device_serial, pair.local_path, pair.remote_path, pair.direction],
+            "INSERT INTO folder_sync_pairs (id, device_serial, local_path, remote_path, direction, conflict_policy) VALUES (?1,?2,?3,?4,?5,?6)",
+            params![pair.id, pair.device_serial, pair.local_path, pair.remote_path, pair.direction, pair.conflict_policy],
         )?;
         Ok(())
     }
@@ -860,8 +905,8 @@ mod tests {
     #[test]
     fn test_contact_crud() {
         let (_tmp, db) = setup_db();
-        db.upsert_contact("DEV1", "c1", "Alice", "[\"123\"]", "[]", "", "{}", "hash1").unwrap();
-        db.upsert_contact("DEV1", "c2", "Bob", "[\"456\"]", "[]", "", "{}", "hash2").unwrap();
+        db.upsert_contact("DEV1", "c1", "Alice", "[\"123\"]", "[]", "", "", "{}", "hash1").unwrap();
+        db.upsert_contact("DEV1", "c2", "Bob", "[\"456\"]", "[]", "", "", "{}", "hash2").unwrap();
 
         let contacts = db.get_contacts("DEV1").unwrap();
         assert_eq!(contacts.len(), 2);
@@ -877,8 +922,8 @@ mod tests {
     #[test]
     fn test_contact_upsert_updates_hash() {
         let (_tmp, db) = setup_db();
-        db.upsert_contact("DEV1", "c1", "Alice", "[]", "[]", "", "{}", "hash_old").unwrap();
-        db.upsert_contact("DEV1", "c1", "Alice Updated", "[]", "[]", "", "{}", "hash_new").unwrap();
+        db.upsert_contact("DEV1", "c1", "Alice", "[]", "[]", "", "", "{}", "hash_old").unwrap();
+        db.upsert_contact("DEV1", "c1", "Alice Updated", "[]", "[]", "", "", "{}", "hash_new").unwrap();
         let contacts = db.get_contacts("DEV1").unwrap();
         assert_eq!(contacts.len(), 1);
         assert_eq!(contacts[0].display_name, "Alice Updated");
@@ -945,6 +990,7 @@ mod tests {
             local_path: "/home/user/photos".to_string(),
             remote_path: "/sdcard/DCIM".to_string(),
             direction: "bidirectional".to_string(),
+            conflict_policy: "keep_both".to_string(),
             enabled: true,
             last_synced: None,
             created_at: String::new(),
@@ -955,6 +1001,7 @@ mod tests {
             local_path: "/home/user/docs".to_string(),
             remote_path: "/sdcard/Documents".to_string(),
             direction: "push_only".to_string(),
+            conflict_policy: "local_wins".to_string(),
             enabled: true,
             last_synced: None,
             created_at: String::new(),
@@ -1005,8 +1052,8 @@ mod tests {
     #[test]
     fn test_device_isolation() {
         let (_tmp, db) = setup_db();
-        db.upsert_contact("DEV1", "c1", "Alice", "[]", "[]", "", "{}", "h1").unwrap();
-        db.upsert_contact("DEV2", "c1", "Bob", "[]", "[]", "", "{}", "h2").unwrap();
+        db.upsert_contact("DEV1", "c1", "Alice", "[]", "[]", "", "", "{}", "h1").unwrap();
+        db.upsert_contact("DEV2", "c1", "Bob", "[]", "[]", "", "", "{}", "h2").unwrap();
         assert_eq!(db.get_contacts("DEV1").unwrap().len(), 1);
         assert_eq!(db.get_contacts("DEV1").unwrap()[0].display_name, "Alice");
         assert_eq!(db.get_contacts("DEV2").unwrap().len(), 1);

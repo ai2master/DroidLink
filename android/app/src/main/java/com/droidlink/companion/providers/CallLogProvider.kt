@@ -65,7 +65,7 @@ class CallLogProvider(private val context: Context) {
                     try {
                         val id = it.getString(idIndex) ?: continue
                         val number = it.getString(numberIndex) ?: ""
-                        val cachedName = it.getString(nameIndex)
+                        val cachedName = it.getString(nameIndex)?.takeIf { name -> name.isNotEmpty() }
                         val type = it.getInt(typeIndex)
                         val date = it.getLong(dateIndex)
                         val duration = it.getLong(durationIndex)
@@ -135,7 +135,7 @@ class CallLogProvider(private val context: Context) {
                     try {
                         val id = it.getString(idIndex) ?: continue
                         val number = it.getString(numberIndex) ?: ""
-                        val cachedName = it.getString(nameIndex)
+                        val cachedName = it.getString(nameIndex)?.takeIf { name -> name.isNotEmpty() }
                         val type = it.getInt(typeIndex)
                         val date = it.getLong(dateIndex)
                         val duration = it.getLong(durationIndex)

@@ -119,7 +119,7 @@ jobs:
       # Clippy: Rust static analysis (deny warnings for code quality)
       - name: Run clippy
         working-directory: src-tauri
-        run: cargo clippy --lib -- -D warnings 2>&1 || true
+        run: cargo clippy --lib -- -D warnings 2>&1
 
   # =====================================================================
   # Job 3: Android Companion 构建检查

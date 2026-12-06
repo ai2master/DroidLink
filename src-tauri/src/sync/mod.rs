@@ -7,11 +7,12 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use thiserror::Error;
-use xxhash_rust::xxh3::xxh3_64;
 
 const POLL_INTERVAL_SECS: u64 = 5;
+// A full scan also catches deletions, which change cursors cannot detect.
+const FORCE_FULL_SYNC_SECS: u64 = 300;
 const TEMP_DIR: &str = "/data/local/tmp";
 
 #[derive(Error, Debug)]
@@ -33,6 +34,9 @@ pub enum SyncError {
 
     #[error("Sync already running for device: {0}")]
     SyncAlreadyRunning(String),
+
+    #[error("Refusing to delete local data from an incomplete snapshot: {0}")]
+    IncompleteSnapshot(String),
 }
 
 pub type Result<T> = std::result::Result<T, SyncError>;
@@ -71,19 +75,25 @@ pub struct SyncEngine {
     db: Arc<Database>,
     active_syncs: Arc<Mutex<HashMap<String, SyncHandle>>>,
     event_tx: Arc<Mutex<Option<Sender<SyncEvent>>>>,
+    change_cursors: Arc<Mutex<HashMap<String, i64>>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ContactWithHash {
     id: String,
     display_name: String,
     phone_numbers: Vec<String>,
     emails: Vec<String>,
+    #[serde(default)]
+    organization: Option<String>,
+    #[serde(default)]
     photo_uri: Option<String>,
     hash: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct MessageWithHash {
     id: String,
     thread_id: String,
@@ -91,28 +101,55 @@ struct MessageWithHash {
     body: String,
     date: i64,
     date_sent: i64,
+    #[serde(rename = "type")]
     type_: i32,
     read: bool,
     hash: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct CallLogWithHash {
     id: String,
     number: String,
+    #[serde(default)]
     cached_name: Option<String>,
+    #[serde(rename = "type")]
     type_: i32,
     date: i64,
     duration: i64,
     hash: String,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChangeSummary {
+    contacts: u64,
+    messages: u64,
+    call_logs: u64,
+}
+
 impl SyncEngine {
+    fn device_now_millis(serial: &str) -> i64 {
+        if let Ok(raw) = adb::shell(serial, "date +%s%3N") {
+            if let Ok(ms) = raw.trim().parse::<i64>() {
+                return ms;
+            }
+        }
+        if let Ok(raw) = adb::shell(serial, "date +%s") {
+            if let Ok(seconds) = raw.trim().parse::<i64>() {
+                return (seconds * 1000).saturating_sub(1000);
+            }
+        }
+        chrono::Utc::now().timestamp_millis()
+    }
+
     pub fn new(db: Arc<Database>) -> Self {
         Self {
             db,
             active_syncs: Arc::new(Mutex::new(HashMap::new())),
             event_tx: Arc::new(Mutex::new(None)),
+            change_cursors: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -159,20 +196,32 @@ impl SyncEngine {
                 info!("No companion app for {}, using content provider fallback", serial);
             }
 
+            let engine = SyncEngine {
+                db: db.clone(),
+                active_syncs: Arc::new(Mutex::new(HashMap::new())),
+                event_tx: event_tx.clone(),
+                change_cursors: Arc::new(Mutex::new(HashMap::new())),
+            };
+
+            let mut last_full_sync = Instant::now();
+
             while running_clone.load(Ordering::Relaxed) {
-                // Check if data has changed via companion broadcast + temp file
-                let should_sync = if has_companion {
-                    Self::check_changes_via_adb(&serial).unwrap_or(true)
+                // A periodic full scan catches deletions and provider rows whose
+                // timestamps did not change; change cursors only see additions.
+                let periodic_sync = last_full_sync.elapsed()
+                    >= Duration::from_secs(FORCE_FULL_SYNC_SECS);
+                let should_sync = periodic_sync || if has_companion {
+                    engine.check_changes_via_adb(&serial).unwrap_or(true)
                 } else {
                     true // Always sync periodically without companion
                 };
 
                 if should_sync {
-                    let engine = SyncEngine {
-                        db: db.clone(),
-                        active_syncs: Arc::new(Mutex::new(HashMap::new())),
-                        event_tx: event_tx.clone(),
-                    };
+                    if periodic_sync {
+                        info!("Running periodic full sync for {}", serial);
+                    }
+                    let sync_started = Self::device_now_millis(&serial);
+                    let mut all_ok = true;
 
                     for data_type in &["contacts", "messages", "call_logs"] {
                         if !running_clone.load(Ordering::Relaxed) {
@@ -187,8 +236,16 @@ impl SyncEngine {
                         };
 
                         if let Err(e) = result {
+                            all_ok = false;
                             error!("Sync error for {} on {}: {}", data_type, serial, e);
                         }
+                    }
+
+                    if all_ok {
+                        engine.change_cursors.lock().insert(serial.clone(), sync_started);
+                    }
+                    if periodic_sync {
+                        last_full_sync = Instant::now();
                     }
                 }
 
@@ -236,6 +293,7 @@ impl SyncEngine {
                 db,
                 active_syncs: Arc::new(Mutex::new(HashMap::new())),
                 event_tx,
+                change_cursors: Arc::new(Mutex::new(HashMap::new())),
             };
 
             match data_type.as_deref() {
@@ -308,6 +366,12 @@ impl SyncEngine {
             .map(|c| (c.contact_id.clone(), c))
             .collect();
 
+        if contacts.is_empty() && !existing_map.is_empty() {
+            return Err(SyncError::IncompleteSnapshot(
+                "contacts query returned no rows; local contacts were preserved".to_string(),
+            ));
+        }
+
         for (idx, contact_with_hash) in contacts.iter().enumerate() {
             let needs_update = if let Some(existing) = existing_map.get(&contact_with_hash.id) {
                 let existing_hash = Self::compute_contact_hash(existing);
@@ -328,7 +392,8 @@ impl SyncEngine {
                     &contact_with_hash.display_name,
                     &phone_json,
                     &email_json,
-                    "",
+                    contact_with_hash.organization.as_deref().unwrap_or(""),
+                    contact_with_hash.photo_uri.as_deref().unwrap_or(""),
                     "{}",
                     &contact_with_hash.hash,
                 ).map_err(|e| SyncError::Database(e.to_string()))?;
@@ -407,6 +472,12 @@ impl SyncEngine {
             .into_iter()
             .map(|m| (m.message_id.clone(), m))
             .collect();
+
+        if messages.is_empty() && !existing_map.is_empty() {
+            return Err(SyncError::IncompleteSnapshot(
+                "messages query returned no rows; local messages were preserved".to_string(),
+            ));
+        }
 
         for (idx, msg_with_hash) in messages.iter().enumerate() {
             let needs_update = if let Some(existing) = existing_map.get(&msg_with_hash.id) {
@@ -506,6 +577,12 @@ impl SyncEngine {
             .map(|c| (c.call_id.clone(), c))
             .collect();
 
+        if call_logs.is_empty() && !existing_map.is_empty() {
+            return Err(SyncError::IncompleteSnapshot(
+                "call log query returned no rows; local call logs were preserved".to_string(),
+            ));
+        }
+
         for (idx, log_with_hash) in call_logs.iter().enumerate() {
             let needs_update = if let Some(existing) = existing_map.get(&log_with_hash.id) {
                 let existing_hash = Self::compute_call_log_hash(existing);
@@ -552,13 +629,23 @@ impl SyncEngine {
     // ========== Companion App via Pure ADB ==========
     // Pattern: adb broadcast -> companion writes JSON to temp file -> adb pull
 
-    fn check_changes_via_adb(serial: &str) -> Result<bool> {
+    fn check_changes_via_adb(&self, serial: &str) -> Result<bool> {
+        let since = self.change_cursors.lock().get(serial).copied().unwrap_or(0);
         let device_path = format!("{}/{}", TEMP_DIR, ".droidlink_changes.json");
+
+        // The companion runs as an app UID and cannot create files in
+        // /data/local/tmp. The shell pre-creates the file with world write access.
+        adb::shell(serial, &format!(
+            "echo -n '__DROIDLINK_PENDING__' > '{}' && chmod 666 '{}'",
+            device_path, device_path
+        )).map_err(|e| SyncError::Adb(e.to_string()))?;
+
         let cmd = format!(
             "am broadcast -a com.droidlink.EXPORT_CHANGES \
              --es output_path '{}' \
+             --el since {} \
              -n com.droidlink.companion/.data.DataExportReceiver 2>/dev/null",
-            device_path
+            device_path, since
         );
         let _ = adb::shell(serial, &cmd).map_err(|e| SyncError::Adb(e.to_string()))?;
 
@@ -573,16 +660,19 @@ impl SyncEngine {
             return Ok(true); // Assume changes if empty
         }
 
-        if let Ok(changes) = serde_json::from_str::<HashMap<String, u64>>(content.trim()) {
-            let total_changes: u64 = changes.values().sum();
-            Ok(total_changes > 0)
-        } else {
-            Ok(true)
+        match serde_json::from_str::<ChangeSummary>(content.trim()) {
+            Ok(changes) => Ok(changes.contacts > 0 || changes.messages > 0 || changes.call_logs > 0),
+            Err(_) => Ok(true),
         }
     }
 
     fn fetch_via_companion_adb(serial: &str, action: &str, data_type: &str) -> Result<String> {
-        let device_path = format!("{}/{}", TEMP_DIR, format!(".droidlink_{}.json", data_type));
+        let device_path = format!("{}/.droidlink_{}.json", TEMP_DIR, data_type);
+        adb::shell(serial, &format!(
+            "echo -n '__DROIDLINK_PENDING__' > '{}' && chmod 666 '{}'",
+            device_path, device_path
+        )).map_err(|e| SyncError::Adb(e.to_string()))?;
+
         let cmd = format!(
             "am broadcast -a {} \
              --es output_path '{}' \
@@ -626,30 +716,50 @@ impl SyncEngine {
 
     // ========== Content Provider Fallback (pure ADB) ==========
 
+    fn content_query_snapshot(serial: &str, query: &str) -> Result<String> {
+        const END_MARKER: &str = "__DROIDLINK_SNAPSHOT_END__";
+        let output = adb::shell(serial, &format!("{} && echo {}", query, END_MARKER))
+            .map_err(|e| SyncError::Adb(e.to_string()))?;
+        if !output.contains(END_MARKER) {
+            return Err(SyncError::IncompleteSnapshot(
+                "content query did not complete".to_string(),
+            ));
+        }
+        Ok(output)
+    }
+
     fn fetch_contacts_via_content(serial: &str) -> Result<Vec<ContactWithHash>> {
-        let output = adb::shell(
+        let output = Self::content_query_snapshot(
             serial,
-            "content query --uri content://com.android.contacts/contacts --projection _id:display_name:has_phone_number"
-        ).map_err(|e| SyncError::Adb(e.to_string()))?;
+            "content query --uri content://com.android.contacts/contacts --projection _id:display_name:has_phone_number",
+        )?;
 
         let mut contacts = Vec::new();
 
         for line in output.lines() {
             if let Some(contact_data) = Self::parse_content_row(line) {
-                if let (Some(id), Some(display_name)) = (
-                    contact_data.get("_id"),
-                    contact_data.get("display_name")
-                ) {
+                if let Some(id) = contact_data.get("_id") {
+                    let display_name = contact_data.get("display_name")
+                        .map(String::as_str)
+                        .unwrap_or("未命名");
                     let phone_numbers = Self::fetch_phone_numbers(serial, id)?;
                     let emails = Self::fetch_emails(serial, id)?;
+                    let organization = Self::fetch_organization(serial, id)?;
 
-                    let hash = Self::compute_contact_hash_raw(id, display_name, &phone_numbers, &emails);
+                    let hash = Self::compute_contact_hash_raw(
+                        id,
+                        display_name,
+                        &phone_numbers,
+                        &emails,
+                        organization.as_deref().unwrap_or(""),
+                    );
 
                     contacts.push(ContactWithHash {
                         id: id.clone(),
-                        display_name: display_name.clone(),
+                        display_name: display_name.to_string(),
                         phone_numbers,
                         emails,
+                        organization,
                         photo_uri: None,
                         hash,
                     });
@@ -660,19 +770,42 @@ impl SyncEngine {
         Ok(contacts)
     }
 
+    fn fetch_organization(serial: &str, contact_id: &str) -> Result<Option<String>> {
+        if !contact_id.chars().all(|c| c.is_ascii_digit()) {
+            return Err(SyncError::Parse(format!("Invalid contact_id: {}", contact_id)));
+        }
+        let output = Self::content_query_snapshot(
+            serial,
+            &format!(
+                "content query --uri content://com.android.contacts/data --projection data4 --where \"contact_id={} AND mimetype='vnd.android.cursor.item/organization'\"",
+                contact_id
+            ),
+        )?;
+
+        let mut organization = None;
+        for line in output.lines() {
+            if let Some(row) = Self::parse_content_row(line) {
+                if let Some(company) = row.get("data4") {
+                    organization = Some(company.clone());
+                }
+            }
+        }
+        Ok(organization)
+    }
+
     fn fetch_phone_numbers(serial: &str, contact_id: &str) -> Result<Vec<String>> {
         // 验证 contact_id 为纯数字，防止 shell 注入
         // Validate contact_id is numeric to prevent shell injection
         if !contact_id.chars().all(|c| c.is_ascii_digit()) {
             return Err(SyncError::Parse(format!("Invalid contact_id: {}", contact_id)));
         }
-        let output = adb::shell(
+        let output = Self::content_query_snapshot(
             serial,
             &format!(
                 "content query --uri content://com.android.contacts/data --projection data1 --where \"contact_id={} AND mimetype='vnd.android.cursor.item/phone_v2'\"",
                 contact_id
-            )
-        ).map_err(|e| SyncError::Adb(e.to_string()))?;
+            ),
+        )?;
 
         let mut numbers = Vec::new();
         for line in output.lines() {
@@ -692,13 +825,13 @@ impl SyncEngine {
         if !contact_id.chars().all(|c| c.is_ascii_digit()) {
             return Err(SyncError::Parse(format!("Invalid contact_id: {}", contact_id)));
         }
-        let output = adb::shell(
+        let output = Self::content_query_snapshot(
             serial,
             &format!(
                 "content query --uri content://com.android.contacts/data --projection data1 --where \"contact_id={} AND mimetype='vnd.android.cursor.item/email_v2'\"",
                 contact_id
-            )
-        ).map_err(|e| SyncError::Adb(e.to_string()))?;
+            ),
+        )?;
 
         let mut emails = Vec::new();
         for line in output.lines() {
@@ -713,37 +846,41 @@ impl SyncEngine {
     }
 
     fn fetch_messages_via_content(serial: &str) -> Result<Vec<MessageWithHash>> {
-        let output = adb::shell(
+        let output = Self::content_query_snapshot(
             serial,
-            "content query --uri content://sms --projection _id:thread_id:address:body:date:date_sent:type:read --sort \"date DESC\" | head -1000"
-        ).map_err(|e| SyncError::Adb(e.to_string()))?;
+            "content query --uri content://sms --projection _id:thread_id:address:body:date:date_sent:type:read --sort \"date DESC\"",
+        )?;
 
         let mut messages = Vec::new();
 
         for line in output.lines() {
             if let Some(row) = Self::parse_content_row(line) {
-                if let (Some(id), Some(thread_id), Some(address), Some(body), Some(date)) = (
-                    row.get("_id"),
-                    row.get("thread_id"),
-                    row.get("address"),
-                    row.get("body"),
-                    row.get("date"),
-                ) {
+                if let Some(id) = row.get("_id") {
+                    let thread_id = row.get("thread_id").map(String::as_str).unwrap_or("0");
+                    let address = row.get("address").map(String::as_str).unwrap_or("");
+                    let body = row.get("body").map(String::as_str).unwrap_or("");
+                    let date = row.get("date").and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
                     let date_sent = row.get("date_sent").and_then(|s| s.parse().ok()).unwrap_or(0);
                     let type_ = row.get("type").and_then(|s| s.parse().ok()).unwrap_or(0);
                     let read = row.get("read").map(|s| s == "1").unwrap_or(false);
 
                     let hash = Self::compute_message_hash_raw(
-                        id, address, body,
-                        date.parse().unwrap_or(0), type_, read,
+                        id,
+                        thread_id,
+                        address,
+                        body,
+                        date,
+                        date_sent,
+                        type_,
+                        read,
                     );
 
                     messages.push(MessageWithHash {
                         id: id.clone(),
-                        thread_id: thread_id.clone(),
-                        address: address.clone(),
-                        body: body.clone(),
-                        date: date.parse().unwrap_or(0),
+                        thread_id: thread_id.to_string(),
+                        address: address.to_string(),
+                        body: body.to_string(),
+                        date,
                         date_sent,
                         type_,
                         read,
@@ -757,36 +894,36 @@ impl SyncEngine {
     }
 
     fn fetch_call_logs_via_content(serial: &str) -> Result<Vec<CallLogWithHash>> {
-        let output = adb::shell(
+        let output = Self::content_query_snapshot(
             serial,
-            "content query --uri content://call_log/calls --projection _id:number:cached_name:type:date:duration --sort \"date DESC\" | head -1000"
-        ).map_err(|e| SyncError::Adb(e.to_string()))?;
+            "content query --uri content://call_log/calls --projection _id:number:cached_name:type:date:duration --sort \"date DESC\"",
+        )?;
 
         let mut call_logs = Vec::new();
 
         for line in output.lines() {
             if let Some(row) = Self::parse_content_row(line) {
-                if let (Some(id), Some(number), Some(date)) = (
-                    row.get("_id"),
-                    row.get("number"),
-                    row.get("date"),
-                ) {
-                    let cached_name = row.get("cached_name").cloned();
+                if let Some(id) = row.get("_id") {
+                    let number = row.get("number").map(String::as_str).unwrap_or("");
+                    let cached_name = row.get("cached_name")
+                        .cloned()
+                        .filter(|name| !name.is_empty());
                     let type_ = row.get("type").and_then(|s| s.parse().ok()).unwrap_or(0);
+                    let date = row.get("date").and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
                     let duration = row.get("duration").and_then(|s| s.parse().ok()).unwrap_or(0);
 
                     let hash = Self::compute_call_log_hash_raw(
                         id, number,
                         cached_name.as_deref(), type_,
-                        date.parse().unwrap_or(0), duration,
+                        date, duration,
                     );
 
                     call_logs.push(CallLogWithHash {
                         id: id.clone(),
-                        number: number.clone(),
+                        number: number.to_string(),
                         cached_name,
                         type_,
-                        date: date.parse().unwrap_or(0),
+                        date,
                         duration,
                         hash,
                     });
@@ -807,10 +944,8 @@ impl SyncEngine {
         // 跳过 "Row: " 前缀, 然后跳过行号 (第一个空格之前的数字)
         // Skip "Row: " prefix, then skip the row number (digits before first space)
         let after_prefix = &line[5..]; // skip "Row: "
-        let fields_str = match after_prefix.find(' ') {
-            Some(pos) => after_prefix[pos + 1..].trim(),
-            None => return None,
-        };
+        let pos = after_prefix.find(' ')?;
+        let fields_str = after_prefix[pos + 1..].trim();
         let mut map = HashMap::new();
 
         for field in fields_str.split(", ") {
@@ -826,53 +961,106 @@ impl SyncEngine {
 
     // ========== Hash Computation ==========
 
+    fn md5_hex(input: &str) -> String {
+        format!("{:x}", md5::compute(input.as_bytes()))
+    }
+
     fn compute_contact_hash(contact: &ContactRecord) -> String {
         let phone_numbers: Vec<String> = serde_json::from_str(&contact.phone_numbers).unwrap_or_default();
         let emails: Vec<String> = serde_json::from_str(&contact.emails).unwrap_or_default();
-        Self::compute_contact_hash_raw(&contact.contact_id, &contact.display_name, &phone_numbers, &emails)
+        Self::compute_contact_hash_raw(
+            &contact.contact_id,
+            &contact.display_name,
+            &phone_numbers,
+            &emails,
+            &contact.organization,
+        )
     }
 
-    fn compute_contact_hash_raw(id: &str, display_name: &str, phone_numbers: &[String], emails: &[String]) -> String {
-        let mut data = Vec::new();
-        data.extend_from_slice(id.as_bytes());
-        data.extend_from_slice(display_name.as_bytes());
-        for number in phone_numbers { data.extend_from_slice(number.as_bytes()); }
-        for email in emails { data.extend_from_slice(email.as_bytes()); }
-        format!("{:x}", xxh3_64(&data))
+    fn compute_contact_hash_raw(
+        id: &str,
+        display_name: &str,
+        phone_numbers: &[String],
+        emails: &[String],
+        organization: &str,
+    ) -> String {
+        Self::md5_hex(&format!(
+            "{}|{}|{}|{}|{}",
+            id,
+            display_name,
+            phone_numbers.join(","),
+            emails.join(","),
+            organization
+        ))
     }
 
     fn compute_message_hash(message: &MessageRecord) -> String {
         let date: i64 = message.date.parse().unwrap_or(0);
+        let date_sent: i64 = message.date_sent.parse().unwrap_or(0);
         let read = message.read != 0;
-        Self::compute_message_hash_raw(&message.message_id, &message.address, &message.body, date, message.msg_type, read)
+        Self::compute_message_hash_raw(
+            &message.message_id,
+            &message.thread_id,
+            &message.address,
+            &message.body,
+            date,
+            date_sent,
+            message.msg_type,
+            read,
+        )
     }
 
-    fn compute_message_hash_raw(id: &str, address: &str, body: &str, date: i64, type_: i32, read: bool) -> String {
-        let mut data = Vec::new();
-        data.extend_from_slice(id.as_bytes());
-        data.extend_from_slice(address.as_bytes());
-        data.extend_from_slice(body.as_bytes());
-        data.extend_from_slice(&date.to_le_bytes());
-        data.extend_from_slice(&type_.to_le_bytes());
-        data.push(if read { 1 } else { 0 });
-        format!("{:x}", xxh3_64(&data))
+    #[allow(clippy::too_many_arguments)]
+    fn compute_message_hash_raw(
+        id: &str,
+        thread_id: &str,
+        address: &str,
+        body: &str,
+        date: i64,
+        date_sent: i64,
+        type_: i32,
+        read: bool,
+    ) -> String {
+        Self::md5_hex(&format!(
+            "{}|{}|{}|{}|{}|{}|{}|{}",
+            id, thread_id, address, body, date, date_sent, type_, read
+        ))
     }
 
     fn compute_call_log_hash(log: &CallLogRecord) -> String {
         let date: i64 = log.date.parse().unwrap_or(0);
-        let cached_name = if log.contact_name.is_empty() { None } else { Some(log.contact_name.as_str()) };
-        Self::compute_call_log_hash_raw(&log.call_id, &log.number, cached_name, log.call_type, date, log.duration)
+        let cached_name = if log.contact_name.is_empty() {
+            None
+        } else {
+            Some(log.contact_name.as_str())
+        };
+        Self::compute_call_log_hash_raw(
+            &log.call_id,
+            &log.number,
+            cached_name,
+            log.call_type,
+            date,
+            log.duration,
+        )
     }
 
-    fn compute_call_log_hash_raw(id: &str, number: &str, cached_name: Option<&str>, type_: i32, date: i64, duration: i64) -> String {
-        let mut data = Vec::new();
-        data.extend_from_slice(id.as_bytes());
-        data.extend_from_slice(number.as_bytes());
-        if let Some(name) = cached_name { data.extend_from_slice(name.as_bytes()); }
-        data.extend_from_slice(&type_.to_le_bytes());
-        data.extend_from_slice(&date.to_le_bytes());
-        data.extend_from_slice(&duration.to_le_bytes());
-        format!("{:x}", xxh3_64(&data))
+    fn compute_call_log_hash_raw(
+        id: &str,
+        number: &str,
+        cached_name: Option<&str>,
+        type_: i32,
+        date: i64,
+        duration: i64,
+    ) -> String {
+        Self::md5_hex(&format!(
+            "{}|{}|{}|{}|{}|{}",
+            id,
+            number,
+            cached_name.unwrap_or("null"),
+            type_,
+            date,
+            duration
+        ))
     }
 }
 
@@ -910,15 +1098,15 @@ mod tests {
 
     #[test]
     fn test_compute_hash_deterministic() {
-        let hash1 = SyncEngine::compute_contact_hash_raw("123", "张三", &["1234567890".to_string()], &["test@example.com".to_string()]);
-        let hash2 = SyncEngine::compute_contact_hash_raw("123", "张三", &["1234567890".to_string()], &["test@example.com".to_string()]);
+        let hash1 = SyncEngine::compute_contact_hash_raw("123", "张三", &["1234567890".to_string()], &["test@example.com".to_string()], "DroidLink");
+        let hash2 = SyncEngine::compute_contact_hash_raw("123", "张三", &["1234567890".to_string()], &["test@example.com".to_string()], "DroidLink");
         assert_eq!(hash1, hash2);
     }
 
     #[test]
     fn test_compute_hash_different_data() {
-        let hash1 = SyncEngine::compute_contact_hash_raw("123", "张三", &["1234567890".to_string()], &[]);
-        let hash2 = SyncEngine::compute_contact_hash_raw("123", "李四", &["1234567890".to_string()], &[]);
+        let hash1 = SyncEngine::compute_contact_hash_raw("123", "张三", &["1234567890".to_string()], &[], "");
+        let hash2 = SyncEngine::compute_contact_hash_raw("123", "李四", &["1234567890".to_string()], &[], "");
         assert_ne!(hash1, hash2);
     }
 }

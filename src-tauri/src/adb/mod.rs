@@ -480,7 +480,7 @@ fn get_adb_version(adb_path: &Path, port: u16) -> Result<String> {
     let output = Command::new(adb_path)
         .args(["-P", &port.to_string(), "version"])
         .output()
-        .map_err(|e| AdbError::IoError(e))?;
+        .map_err(AdbError::IoError)?;
 
     if output.status.success() {
         let text = String::from_utf8_lossy(&output.stdout);

@@ -63,6 +63,10 @@ pub struct ClipboardBridge {
     max_size: usize,
 }
 
+impl Default for ClipboardBridge {
+    fn default() -> Self { Self::new() }
+}
+
 impl ClipboardBridge {
     pub fn new() -> Self {
         Self {
@@ -105,6 +109,7 @@ impl ClipboardBridge {
     /// - 应用被强制停止
     /// - Android 10+ 后台限制
     /// - SELinux 策略阻止
+    ///
     /// Prefer Activity method because broadcasts silently fail when:
     /// - App is force-stopped
     /// - Android 10+ background restrictions
@@ -173,6 +178,7 @@ impl ClipboardBridge {
     /// - service call clipboard 的事务码在不同 Android 版本不一致
     /// - 错误响应的 Parcel 会被解析为乱码
     /// - Android 10+ 后台限制
+    ///
     /// No longer prefer Binder call because:
     /// - service call clipboard transaction codes vary across Android versions
     /// - Error Parcel responses get parsed as garbled text
@@ -600,6 +606,7 @@ fn send_via_file_transfer(serial: &str, content: &str) -> ClipResult<()> {
     result
 }
 
+#[allow(dead_code)]
 fn receive_via_file_transfer(serial: &str) -> ClipResult<String> {
     let cmd = format!(
         "am broadcast -a com.droidlink.GET_CLIPBOARD_FILE \
@@ -691,7 +698,7 @@ fn send_via_activity(serial: &str, content: &str) -> ClipResult<()> {
 
 fn base64_encode(data: &[u8]) -> String {
     const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut result = String::with_capacity((data.len() + 2) / 3 * 4);
+    let mut result = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
         let b0 = chunk[0] as u32;
         let b1 = chunk.get(1).copied().unwrap_or(0) as u32;

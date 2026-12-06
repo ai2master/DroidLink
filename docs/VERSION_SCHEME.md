@@ -288,6 +288,10 @@ Because Desktop and Companion share the same CI build pipeline. Every Desktop co
 
 Desktop sends `EXPORT_CHANGES` broadcast to Companion's `DataExportReceiver` via ADB. The receiver writes JSON containing `protocolVersion` to temp file `/data/local/tmp/.droidlink_proto_check.json`, which Desktop reads and parses.
 
+新版响应同时包含 `contacts`、`messages`、`callLogs` 三个变化计数 (自 `--el since` 起)。旧 Desktop 把这些值求和后仍会触发同步，因此无需递增协议版本；Desktop 的协议探测使用 `Long.MAX_VALUE` 作为 since，Companion 会跳过计数查询，只返回 `protocolVersion`。
+
+New responses also include `contacts`, `messages`, and `callLogs` change counts since `--el since`. Old Desktops still trigger a sync because they sum all values, so no protocol bump is needed. The Desktop protocol probe uses `Long.MAX_VALUE` as `since`, and the Companion skips counting queries and only returns `protocolVersion`.
+
 ### Q: 旧版 Companion (没有 protocolVersion) 怎么处理？/ How are old Companions handled?
 
 **A:** 如果 `get_device_protocol_version()` 返回 `None` (旧版 Companion 的 EXPORT_CHANGES 响应不含此字段)，则回退到 versionName 字符串比较。这确保了向后兼容。

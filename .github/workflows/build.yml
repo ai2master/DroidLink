@@ -29,6 +29,10 @@ env:
   CARGO_TERM_COLOR: always
   NODE_VERSION: '20'
   RUST_TOOLCHAIN: 'stable'
+  ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+  ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+  ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+  ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
 
 jobs:
   build:
@@ -40,7 +44,7 @@ jobs:
             target: linux
           - platform: windows-2022
             target: windows
-          - platform: macos-14
+          - platform: macos-15
             target: macos
 
     runs-on: ${{ matrix.platform }}
@@ -80,6 +84,31 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.5'
+
+      # Restore an optional release signing key. Without it, Gradle falls back to
+      # the debug key so CI still produces a runnable companion APK.
+      - name: Configure Android signing
+        if: env.ANDROID_KEYSTORE_BASE64 != ''
+        shell: bash
+        run: |
+          PYTHON=python3
+          if ! command -v python3 >/dev/null 2>&1; then
+            PYTHON=python
+          fi
+          "$PYTHON" - <<'PY'
+          import base64, os
+          from pathlib import Path
+          Path("android/droidlink-release.p12").write_bytes(
+              base64.b64decode(os.environ["ANDROID_KEYSTORE_BASE64"])
+          )
+          Path("android/keystore.properties").write_text(
+              "storeFile=droidlink-release.p12\n"
+              f"storePassword={os.environ['ANDROID_KEYSTORE_PASSWORD']}\n"
+              f"keyAlias={os.environ['ANDROID_KEY_ALIAS']}\n"
+              f"keyPassword={os.environ['ANDROID_KEY_PASSWORD']}\n",
+              encoding="utf-8",
+          )
+          PY
 
       # Linux 依赖 / Linux dependencies
       - name: Install Linux dependencies
@@ -184,7 +213,7 @@ jobs:
           head -3 src-tauri/Cargo.toml
 
       - name: Install npm dependencies
-        run: npm ci || npm install
+        run: npm install
 
       # =====================================================================
       # 构建 Android Companion APK + 生成版本元数据
@@ -256,26 +285,37 @@ jobs:
 
       # 下载 Google 官方 platform-tools (内含 ADB)
       # Download official Google platform-tools (contains ADB)
-      # Note: Google uses "-latest" URLs that always point to the newest version,
-      # so pinned checksums would break on updates. We verify the binary works instead.
+      # Pin the version so the download can be verified against Google's published checksum.
       - name: Download platform-tools
         shell: bash
         run: |
           mkdir -p src-tauri/resources/adb
+          PLATFORM_TOOLS_VERSION="37.0.3"
+          ARCHIVE=""
+          EXPECTED_SHA1=""
           if [ "${{ matrix.target }}" == "windows" ]; then
-            curl -L --fail -o platform-tools.zip "https://dl.google.com/android/repository/platform-tools-latest-windows.zip"
-            unzip -q platform-tools.zip
+            ARCHIVE="platform-tools_r${PLATFORM_TOOLS_VERSION}-win.zip"
+            EXPECTED_SHA1="7fea85bc18d0480bc81d3603952d666f49496e5a"
+          elif [ "${{ matrix.target }}" == "macos" ]; then
+            ARCHIVE="platform-tools_r${PLATFORM_TOOLS_VERSION}-darwin.zip"
+            EXPECTED_SHA1="d48920e2650321710b4d15d3acd9e277d59cd55b"
+          elif [ "${{ matrix.target }}" == "linux" ]; then
+            ARCHIVE="platform-tools_r${PLATFORM_TOOLS_VERSION}-linux.zip"
+            EXPECTED_SHA1="e1579b288a7ae4e9bc28dedec6a154d78b3c04ed"
+          fi
+          curl -L --fail -o platform-tools.zip "https://dl.google.com/android/repository/${ARCHIVE}"
+          echo "${EXPECTED_SHA1}  platform-tools.zip" > platform-tools.sha1
+          if command -v sha1sum >/dev/null 2>&1; then
+            sha1sum -c platform-tools.sha1
+          else
+            shasum -a 1 -c platform-tools.sha1
+          fi
+          unzip -q platform-tools.zip
+          if [ "${{ matrix.target }}" == "windows" ]; then
             cp platform-tools/adb.exe src-tauri/resources/adb/
             cp platform-tools/AdbWinApi.dll src-tauri/resources/adb/
             cp platform-tools/AdbWinUsbApi.dll src-tauri/resources/adb/
-          elif [ "${{ matrix.target }}" == "macos" ]; then
-            curl -L --fail -o platform-tools.zip "https://dl.google.com/android/repository/platform-tools-latest-darwin.zip"
-            unzip -q platform-tools.zip
-            cp platform-tools/adb src-tauri/resources/adb/
-            chmod +x src-tauri/resources/adb/adb
-          elif [ "${{ matrix.target }}" == "linux" ]; then
-            curl -L --fail -o platform-tools.zip "https://dl.google.com/android/repository/platform-tools-latest-linux.zip"
-            unzip -q platform-tools.zip
+          else
             cp platform-tools/adb src-tauri/resources/adb/
             chmod +x src-tauri/resources/adb/adb
           fi
@@ -315,6 +355,12 @@ jobs:
           elif [ "${{ matrix.target }}" == "windows" ]; then
             # On Windows, download pre-built scrcpy release (building from source on Windows CI is very complex)
             curl -L --fail -o /tmp/scrcpy-win.zip "https://github.com/Genymobile/scrcpy/releases/download/v${SCRCPY_VERSION}/scrcpy-win64-v${SCRCPY_VERSION}.zip"
+            echo "0c05ea395d95cfe36bee974eeb435a3db87ea5594ff738370d5dc3068a9538ca  /tmp/scrcpy-win.zip" > /tmp/scrcpy-win.sha256
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum -c /tmp/scrcpy-win.sha256
+            else
+              shasum -a 256 -c /tmp/scrcpy-win.sha256
+            fi
             unzip -q /tmp/scrcpy-win.zip -d /tmp/scrcpy-win
             cp /tmp/scrcpy-win/scrcpy-win64-v${SCRCPY_VERSION}/scrcpy.exe src-tauri/resources/scrcpy/
             cp /tmp/scrcpy-win/scrcpy-win64-v${SCRCPY_VERSION}/scrcpy-server src-tauri/resources/scrcpy/
@@ -333,6 +379,12 @@ jobs:
           SCRCPY_VERSION="3.1"
           curl -L --fail -o src-tauri/resources/scrcpy/scrcpy-server \
             "https://github.com/Genymobile/scrcpy/releases/download/v${SCRCPY_VERSION}/scrcpy-server-v${SCRCPY_VERSION}"
+          echo "958f0944a62f23b1f33a16e9eb14844c1a04b882ca175a738c16d23cb22b86c0  src-tauri/resources/scrcpy/scrcpy-server" > /tmp/scrcpy-server.sha256
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum -c /tmp/scrcpy-server.sha256
+          else
+            shasum -a 256 -c /tmp/scrcpy-server.sha256
+          fi
           ls -lah src-tauri/resources/scrcpy/
 
       - name: Build Tauri app

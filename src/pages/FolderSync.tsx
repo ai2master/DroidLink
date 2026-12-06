@@ -25,6 +25,7 @@ interface SyncPair {
   localPath: string;
   remotePath: string;
   direction: string;
+  conflictPolicy: string;
   enabled: boolean;
   lastSynced: string | null;
   createdAt: string;

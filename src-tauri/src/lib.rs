@@ -159,7 +159,28 @@ pub fn run() {
         .plugin(tauri_plugin_drag::init())
         .setup(|app| {
             let data_dir = app.path().app_data_dir().expect("Failed to get app data dir");
-            let data_path = data_dir.join("droidlink-data");
+            let default_data_path = data_dir.join("droidlink-data");
+
+            let configured_path = {
+                let probe_db = Database::new(&default_data_path).expect("Failed to initialize database");
+                probe_db.get_setting("custom_data_path").ok().flatten()
+            };
+
+            let data_path = match configured_path {
+                Some(raw) if !raw.trim().is_empty() => {
+                    let candidate = std::path::PathBuf::from(raw);
+                    if candidate.is_dir() && candidate.join("droidlink.db").exists() {
+                        candidate
+                    } else {
+                        log::warn!(
+                            "Configured data path is not usable, using default: {:?}",
+                            candidate
+                        );
+                        default_data_path
+                    }
+                }
+                _ => default_data_path,
+            };
 
             log::info!("Data path: {:?}", data_path);
 
@@ -202,7 +223,16 @@ pub fn run() {
             }
 
             // 初始化版本管理器 / Initialize version manager
-            let version_manager = Arc::new(VersionManager::new(db.clone(), &data_path));
+            let mut version_manager = VersionManager::new(db.clone(), &data_path);
+            let retention_days = db.get_setting("version_history_days")
+                .ok().flatten()
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(90);
+            version_manager.set_retention_days(retention_days);
+            if let Err(e) = version_manager.cleanup_old_versions() {
+                log::warn!("Version cleanup failed: {}", e);
+            }
+            let version_manager = Arc::new(version_manager);
 
             // 初始化同步引擎 (纯 ADB, 无 TCP)
             // Initialize sync engine (pure ADB, no TCP)
@@ -294,7 +324,7 @@ pub fn run() {
                                             let device_version = if installed {
                                                 adb::shell(&serial_for_check, "dumpsys package com.droidlink.companion | grep versionName")
                                                     .ok()
-                                                    .and_then(|v| v.lines().find(|l| l.contains("versionName")).map(|l| l.split('=').last().unwrap_or("").trim().to_string()))
+                                                    .and_then(|v| v.lines().find(|l| l.contains("versionName")).map(|l| l.split('=').next_back().unwrap_or("").trim().to_string()))
                                                     .unwrap_or_default()
                                             } else {
                                                 String::new()

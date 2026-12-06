@@ -7,6 +7,7 @@ import android.content.Context
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.Process
 import android.util.Log
 import java.io.File
 
@@ -65,6 +66,13 @@ class ClipboardActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        val launchedFrom = launchedFromUid
+        if (launchedFrom != Process.SHELL_UID && launchedFrom != Process.myUid() && launchedFrom != 0) {
+            Log.w(TAG, "Rejected ClipboardActivity launch from uid $launchedFrom")
+            finish()
+            return
+        }
+
         val action = intent.getStringExtra(EXTRA_ACTION) ?: ""
         Log.d(TAG, "ClipboardActivity started with action: $action")
 
@@ -114,6 +122,10 @@ class ClipboardActivity : Activity() {
      */
     private fun handleGet(clipboardManager: ClipboardManager) {
         val outputPath = intent.getStringExtra(EXTRA_OUTPUT_PATH) ?: DEFAULT_OUTPUT_PATH
+        if (!isAllowedTempPath(outputPath)) {
+            Log.e(TAG, "Rejected output path: $outputPath")
+            return
+        }
         try {
             val clipData = clipboardManager.primaryClip
             val text = if (clipData != null && clipData.itemCount > 0) {
@@ -155,6 +167,10 @@ class ClipboardActivity : Activity() {
     private fun handleSet(clipboardManager: ClipboardManager) {
         try {
             val inputPath = intent.getStringExtra(EXTRA_INPUT_PATH) ?: DEFAULT_INPUT_PATH
+            if (!isAllowedTempPath(inputPath)) {
+                Log.e(TAG, "Rejected input path: $inputPath")
+                return
+            }
 
             val file = File(inputPath)
             if (!file.exists()) {
@@ -187,6 +203,10 @@ class ClipboardActivity : Activity() {
         } catch (e: Exception) {
             Log.e(TAG, "Error setting clipboard from text", e)
         }
+    }
+
+    private fun isAllowedTempPath(path: String): Boolean {
+        return path.startsWith("/data/local/tmp/") && !path.contains("..")
     }
 
     override fun onDestroy() {

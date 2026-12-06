@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -49,22 +51,49 @@ android {
         }
     }
 
+    // Signing credentials are never stored in this repository.
+    // Provide android/keystore.properties (git-ignored) or environment variables.
+    val signingProperties = Properties()
+    val signingPropertiesFile = rootProject.file("keystore.properties")
+    if (signingPropertiesFile.exists()) {
+        signingPropertiesFile.inputStream().use { signingProperties.load(it) }
+    }
+    fun signingValue(name: String): String? =
+        signingProperties.getProperty(name)?.takeIf { it.isNotBlank() }
+            ?: System.getenv(name)?.takeIf { it.isNotBlank() }
+
+    val releaseStoreFile = signingValue("storeFile")?.let { rootProject.file(it) }
+    val hasReleaseSigning = releaseStoreFile?.exists() == true &&
+        !signingValue("storePassword").isNullOrEmpty() &&
+        !signingValue("keyPassword").isNullOrEmpty()
+
     signingConfigs {
-        create("companion") {
-            storeFile = file("../droidlink-companion.p12")
-            storePassword = "droidlink2024"
-            keyAlias = "droidlink-companion"
-            keyPassword = "droidlink2024"
+        if (hasReleaseSigning) {
+            create("companion") {
+                storeFile = releaseStoreFile!!
+                storePassword = signingValue("storePassword")
+                keyAlias = signingValue("keyAlias") ?: "droidlink-companion"
+                keyPassword = signingValue("keyPassword")
+            }
         }
     }
 
     buildTypes {
         debug {
-            signingConfig = signingConfigs.getByName("companion")
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("companion")
+            }
         }
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("companion")
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("companion")
+            } else {
+                // Keeps local/CI builds runnable without shipping a shared private key.
+                // Production builds MUST configure keystore.properties or CI secrets.
+                println("WARNING: no release signing key configured; using the debug key")
+                signingConfig = signingConfigs.getByName("debug")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

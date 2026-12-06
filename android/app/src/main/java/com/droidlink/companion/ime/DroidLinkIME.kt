@@ -73,7 +73,13 @@ class DroidLinkIME : InputMethodService() {
             }
         }
 
-        registerReceiver(textReceiver, filter, Context.RECEIVER_EXPORTED)
+        registerReceiver(
+            textReceiver,
+            filter,
+            "android.permission.DUMP",
+            null,
+            Context.RECEIVER_EXPORTED,
+        )
         Log.i(TAG, "Broadcast receiver registered")
     }
 

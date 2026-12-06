@@ -12,7 +12,7 @@ DroidLink 采用 Tauri v2 架构，由三部分组成：
 |  | React 前端        |    | Rust 后端             |   |
 |  | (WebView)        |<-->| (Tauri Core)         |   |
 |  |                  |IPC |                      |   |
-|  | - Ant Design UI  |    | - ADB 管理            |   |
+|  | - Radix UI      |    | - ADB 管理            |   |
 |  | - Zustand 状态    |    | - 数据同步引擎         |   |
 |  | - react-i18next  |    | - SQLite 数据库       |   |
 |  | - react-router   |    | - 版本管理            |   |
@@ -56,6 +56,7 @@ DroidLink 采用 Tauri v2 架构，由三部分组成：
 | 纯 ADB USB | 所有通信仅通过 `adb shell`、`adb push`、`adb pull` |
 | 被动模式 | Android 端仅响应 ADB 广播命令，不主动发起连接 |
 | 单向控制 | 桌面端控制 Android 端，反向不可行 |
+| 广播/Activity 保护 | ADB 接口要求 `android.permission.DUMP` (仅 shell 等特权调用者持有)，并校验启动 UID |
 
 ### 数据流向
 
@@ -94,7 +95,7 @@ Android 端响应:
 | 框架 | Tauri | 2.x |
 | 后端语言 | Rust | 2021 edition |
 | 前端框架 | React | 19.x |
-| UI 组件库 | Ant Design | 5.22+ |
+| UI 组件库 | Radix UI + Tailwind CSS | 4.x |
 | 状态管理 | Zustand | 5.x |
 | 国际化 | react-i18next | 15.x |
 | 路由 | react-router-dom | 7.x |
@@ -105,7 +106,7 @@ Android 端响应:
 | 序列化 | serde / serde_json | 1.x |
 | 异步运行时 | Tokio | 1.x |
 | 文件监控 | notify | 7.x |
-| 哈希 | xxhash-rust (xxh3) | 0.8 |
+| 哈希 | MD5 (同步记录) / xxhash-rust (文件夹传输) | - |
 | 日期时间 | chrono | 0.4 |
 
 ### Android 端
@@ -154,7 +155,7 @@ src-tauri/src/
 │   ├── SyncEngine          # 同步调度和状态管理
 │   ├── fetch_via_companion_adb()  # 通过 ADB 广播+pull 获取数据
 │   ├── sync_contacts/messages/call_logs  # 按类型同步
-│   └── 冲突检测             # 基于 xxh3 哈希的变更检测
+│   └── 冲突检测             # 基于 xxh3 哈希的文件夹变更检测
 │
 ├── version/mod.rs          # 版本管理 / Version management
 │   ├── VersionManager      # 版本创建、查询、恢复
@@ -285,10 +286,10 @@ SyncEngine.sync_contacts(serial)
      -> 读取本地 JSON 文件
      -> 清理临时文件 (本地 + 设备端)
   -> 解析 JSON 为 Vec<Contact>
-  -> 与数据库中现有数据比较 (xxh3 哈希)
+  -> 与数据库中现有数据比较 (MD5 哈希)
   -> 对变更的记录:
-     -> VersionManager.create_version() 创建版本快照
      -> db.upsert_contact() 更新数据库
+     -> 同步不会为每条记录创建版本快照，避免消息/通话记录历史膨胀
   -> 发射 sync-complete 事件
 ```
 
@@ -335,7 +336,7 @@ SQLite 数据库位于 Tauri 应用数据目录下：
 | phone_numbers | TEXT | JSON 数组 |
 | emails | TEXT | JSON 数组 |
 | organization | TEXT | 组织/公司 |
-| hash | TEXT | xxh3 哈希 |
+| hash | TEXT | MD5 哈希 (联系人/短信/通话记录) |
 | updated_at | TEXT | 更新时间 |
 
 ### messages / call_logs 表
