@@ -28,14 +28,11 @@ pub type ScrcpyResult<T> = Result<T, ScrcpyError>;
 ///   Uses DroidLink IME to send full text (suitable for CJK input)
 /// - KeyboardPassthrough: 传递原始按键事件，相当于实体键盘 (使用手机自带输入法)
 ///   Passes raw key events like a physical keyboard (uses phone's native IME)
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub enum InputMode {
+    #[default]
     DroidLinkIME,
     KeyboardPassthrough,
-}
-
-impl Default for InputMode {
-    fn default() -> Self { InputMode::DroidLinkIME }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -151,12 +148,18 @@ impl Default for ScrcpyOptions {
 
 struct ScrcpyInstance {
     child: Child,
+    #[allow(dead_code)]
     serial: String,
+    #[allow(dead_code)]
     options: ScrcpyOptions,
 }
 
 pub struct ScrcpyManager {
     instances: Arc<Mutex<HashMap<String, ScrcpyInstance>>>,
+}
+
+impl Default for ScrcpyManager {
+    fn default() -> Self { Self::new() }
 }
 
 impl ScrcpyManager {
@@ -804,6 +807,7 @@ fn scrcpy_binary_or_error() -> ScrcpyResult<String> {
 
 /// 向后兼容: 返回 scrcpy 路径字符串 (用于 check_available 等不需要精确错误的场景)
 /// Backward compat: return scrcpy path string (for check_available etc.)
+#[allow(dead_code)]
 fn scrcpy_binary() -> String {
     scrcpy_binary_or_error().unwrap_or_else(|_| default_scrcpy_name())
 }
@@ -946,7 +950,7 @@ fn is_valid_ime_id(ime_id: &str) -> bool {
 /// Base64 encode bytes (for safe text transmission via shell)
 fn base64_encode(data: &[u8]) -> String {
     const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut result = String::with_capacity((data.len() + 2) / 3 * 4);
+    let mut result = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
         let b0 = chunk[0] as u32;
         let b1 = chunk.get(1).copied().unwrap_or(0) as u32;

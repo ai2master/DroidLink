@@ -32,7 +32,6 @@ use xxhash_rust::xxh3::xxh3_64;
 /// 2. Report progress via file size tracking during transfer
 /// 3. For FAT32 SD cards, warn user about 4GB limit
 /// 4. Chunked transfer not needed - ADB handles this internally
-
 const IGNORE_FILE_NAME: &str = ".droidlinkignore";
 const VERSIONS_DIR: &str = ".droidlink_versions";
 
@@ -101,16 +100,13 @@ pub enum FolderSyncEvent {
 }
 
 /// Conflict resolution policy (configurable per sync pair, like Syncthing)
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub enum ConflictPolicy {
+    #[default]
     KeepBoth,
     LocalWins,
     RemoteWins,
     NewestWins,
-}
-
-impl Default for ConflictPolicy {
-    fn default() -> Self { ConflictPolicy::KeepBoth }
 }
 
 impl ConflictPolicy {
@@ -234,7 +230,7 @@ impl IgnorePatterns {
                 return false;
             }
         }
-        parts.last().map_or(true, |last| last.is_empty() || pos == text.len())
+        parts.last().is_none_or(|last| last.is_empty() || pos == text.len())
     }
 }
 
@@ -353,7 +349,7 @@ impl FolderSync {
 
         // Calculate local MD5
         let local_md5 = Self::md5_local_file(Path::new(local_path))
-            .map_err(|e| FolderSyncError::IoError(std::io::Error::new(std::io::ErrorKind::Other, e.to_string())))?;
+            .map_err(|e| FolderSyncError::IoError(std::io::Error::other(e.to_string())))?;
 
         // Create journal entry
         let _ = self.db.create_transfer_entry(&TransferJournalEntry {
@@ -598,10 +594,10 @@ impl FolderSync {
             let size = parts[1].parse::<u64>().unwrap_or(0);
             let modified = parts[2].parse::<f64>().unwrap_or(0.0) as u64;
 
-            let relative = if full.starts_with(&base) {
-                full[base.len()..].to_string()
-            } else if full.starts_with(remote_path) {
-                full[remote_path.len()..].trim_start_matches('/').to_string()
+            let relative = if let Some(stripped) = full.strip_prefix(base.as_str()) {
+                stripped.to_string()
+            } else if let Some(stripped) = full.strip_prefix(remote_path) {
+                stripped.trim_start_matches('/').to_string()
             } else { continue; };
 
             if relative.is_empty() || ignore.is_ignored(&relative) { continue; }
@@ -643,8 +639,8 @@ impl FolderSync {
             if entry.file_type().is_file() {
                 if let Ok(m) = entry.metadata() {
                     if let Ok(mod_time) = m.modified() {
-                        if mod_time < cutoff {
-                            if std::fs::remove_file(entry.path()).is_ok() { cleaned += 1; }
+                        if mod_time < cutoff && std::fs::remove_file(entry.path()).is_ok() {
+                            cleaned += 1;
                         }
                     }
                 }
@@ -827,7 +823,6 @@ impl FolderSync {
         let changes = Self::detect_changes(&local_files, &remote_files, &index, &pair.direction, remote_path, local_path);
         let total = changes.len() as u64;
         let mut result = SyncResult::default();
-        let mut current = 0u64;
 
         let conflict_policy = ConflictPolicy::from_name(&pair.conflict_policy);
 
@@ -838,8 +833,8 @@ impl FolderSync {
             .map(|v| v == "true")
             .unwrap_or(false);
 
-        for change in changes {
-            current += 1;
+        for (index, change) in changes.into_iter().enumerate() {
+            let current = index as u64 + 1;
             self.emit_event(FolderSyncEvent::Progress {
                 pair_id: pair_id.to_string(), current, total,
                 file: change.relative_path.clone(), action: format!("{:?}", change.action),
@@ -1080,7 +1075,7 @@ impl FolderSync {
             return true;
         }
         remote.iter().any(|(rel, r)| {
-            indexed.get(rel).map_or(true, |entry| {
+            indexed.get(rel).is_none_or(|entry| {
                 let stored_mod = entry.remote_modified.as_ref()
                     .and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
                 let stored_size = entry.remote_size.unwrap_or(0) as u64;
@@ -1093,6 +1088,7 @@ impl FolderSync {
     /// Uses change detection before a full sync:
     /// - PC side: `notify` watcher (inotify/FSEvents) sets a dirty flag per pair
     /// - Android side: `find -newer` plus an index comparison for deletions
+    ///
     /// Only does the full scan + sync when changes are detected.
     pub fn start_auto_sync(&self, serial: &str) {
         use std::sync::atomic::{AtomicBool, Ordering};

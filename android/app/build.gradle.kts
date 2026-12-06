@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -51,7 +53,7 @@ android {
 
     // Signing credentials are never stored in this repository.
     // Provide android/keystore.properties (git-ignored) or environment variables.
-    val signingProperties = java.util.Properties()
+    val signingProperties = Properties()
     val signingPropertiesFile = rootProject.file("keystore.properties")
     if (signingPropertiesFile.exists()) {
         signingPropertiesFile.inputStream().use { signingProperties.load(it) }

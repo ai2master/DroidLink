@@ -324,7 +324,7 @@ pub fn run() {
                                             let device_version = if installed {
                                                 adb::shell(&serial_for_check, "dumpsys package com.droidlink.companion | grep versionName")
                                                     .ok()
-                                                    .and_then(|v| v.lines().find(|l| l.contains("versionName")).map(|l| l.split('=').last().unwrap_or("").trim().to_string()))
+                                                    .and_then(|v| v.lines().find(|l| l.contains("versionName")).map(|l| l.split('=').next_back().unwrap_or("").trim().to_string()))
                                                     .unwrap_or_default()
                                             } else {
                                                 String::new()

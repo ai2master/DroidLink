@@ -1021,7 +1021,7 @@ pub async fn check_companion_app(serial: String, app_handle: tauri::AppHandle) -
     let device_version = version_output
         .lines()
         .find(|l| l.contains("versionName"))
-        .and_then(|l| l.split('=').last())
+        .and_then(|l| l.split('=').next_back())
         .map(|v| v.trim().to_string())
         .unwrap_or_default();
 
@@ -1105,9 +1105,9 @@ pub fn get_device_protocol_version_public(serial: &str) -> Option<u32> {
 ///
 /// 返回值 / Return value:
 ///   - Some(version) ── 成功获取协议版本号
-///                       Successfully retrieved protocol version
+///     Successfully retrieved protocol version
 ///   - None ── 获取失败 (Companion 未运行/旧版无此字段/ADB 通信错误)
-///              Failed (Companion not running / old version lacks field / ADB error)
+///     Failed (Companion not running / old version lacks field / ADB error)
 ///
 /// 注意事项 / Notes:
 ///   - 此操作需要 Companion 已安装且 broadcast receiver 已注册

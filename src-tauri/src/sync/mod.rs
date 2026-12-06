@@ -944,10 +944,8 @@ impl SyncEngine {
         // 跳过 "Row: " 前缀, 然后跳过行号 (第一个空格之前的数字)
         // Skip "Row: " prefix, then skip the row number (digits before first space)
         let after_prefix = &line[5..]; // skip "Row: "
-        let fields_str = match after_prefix.find(' ') {
-            Some(pos) => after_prefix[pos + 1..].trim(),
-            None => return None,
-        };
+        let pos = after_prefix.find(' ')?;
+        let fields_str = after_prefix[pos + 1..].trim();
         let mut map = HashMap::new();
 
         for field in fields_str.split(", ") {
