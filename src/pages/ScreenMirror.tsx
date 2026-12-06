@@ -57,6 +57,7 @@ export default function ScreenMirror() {
     crop: '',
     displayId: '',
     rotation: '',
+    hwdec: 'default',
     preferText: false,
   });
   const [showAdvanced, setShowAdvanced] = useState(false);
@@ -151,6 +152,7 @@ export default function ScreenMirror() {
           crop: advancedOptions.crop || null,
           displayId: advancedOptions.displayId ? Number(advancedOptions.displayId) : null,
           rotation: advancedOptions.rotation ? Number(advancedOptions.rotation) : null,
+          hwdec: advancedOptions.hwdec === 'default' ? null : advancedOptions.hwdec,
           // 摄像头镜像 / Camera mirroring
           videoSource: cameraMode ? 'camera' : null,
           cameraFacing: cameraMode ? cameraOptions.facing : null,
@@ -505,6 +507,29 @@ export default function ScreenMirror() {
                 />
               </div>
               <div className="flex justify-between items-center">
+                <div className="flex-1 mr-4">
+                  <span>{t('screenMirror.hardwareDecoding')}</span>
+                  <div className="text-[var(--font-size-xs)] text-gray-500 mt-0.5">
+                    {t('screenMirror.hardwareDecodingDesc')}
+                  </div>
+                </div>
+                <Select
+                  value={advancedOptions.hwdec}
+                  onValueChange={(v) => setAdvancedOptions((o) => ({ ...o, hwdec: v }))}
+                >
+                  <SelectTrigger className="w-[180px]" disabled={running}>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="default">{t('screenMirror.hwdecDefault')}</SelectItem>
+                    <SelectItem value="disabled">{t('screenMirror.hwdecDisabled')}</SelectItem>
+                    <SelectItem value="vaapi">VA-API (Linux)</SelectItem>
+                    <SelectItem value="d3d11va">D3D11VA (Windows)</SelectItem>
+                    <SelectItem value="videotoolbox">VideoToolbox (macOS)</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="flex justify-between items-center">
                 <span>{t('screenMirror.disableAudio')}</span>
                 <Switch checked={options.noAudio} onCheckedChange={(v) => setOptions((o) => ({ ...o, noAudio: v }))} disabled={running} />
               </div>
@@ -762,12 +787,12 @@ export default function ScreenMirror() {
                   <span className="text-[var(--font-size-xs)] text-gray-500">{t('screenMirror.advDisplayIdDesc')}</span>
                 </div>
 
-                {/* --rotation / 旋转 */}
+                {/* --orientation / 旋转 */}
                 <div className="flex flex-col gap-1">
                   <div className="flex justify-between items-center">
                     <div>
                       <span className="font-medium">{t('screenMirror.advRotation')}</span>
-                      <code className="ml-2 text-[var(--font-size-xs)] bg-gray-100 px-1.5 py-0.5 rounded">--rotation</code>
+                      <code className="ml-2 text-[var(--font-size-xs)] bg-gray-100 px-1.5 py-0.5 rounded">--orientation</code>
                     </div>
                     <Select
                       value={advancedOptions.rotation || 'none'}
@@ -779,9 +804,9 @@ export default function ScreenMirror() {
                       <SelectContent>
                         <SelectItem value="none">{t('screenMirror.advRotationNone')}</SelectItem>
                         <SelectItem value="0">0° ({t('screenMirror.advRotationNatural')})</SelectItem>
-                        <SelectItem value="1">90° ({t('screenMirror.advRotationCCW')})</SelectItem>
-                        <SelectItem value="2">180°</SelectItem>
-                        <SelectItem value="3">270° ({t('screenMirror.advRotationCW')})</SelectItem>
+                        <SelectItem value="90">90°</SelectItem>
+                        <SelectItem value="180">180°</SelectItem>
+                        <SelectItem value="270">270°</SelectItem>
                       </SelectContent>
                     </Select>
                   </div>

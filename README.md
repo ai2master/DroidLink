@@ -40,10 +40,12 @@ DroidLink is a cross-platform desktop application that manages Android devices o
 
 ### Screen Mirroring
 
-- **Real-time screen mirror** via bundled scrcpy (built from source on Linux/macOS)
+- **Real-time screen mirror** via bundled scrcpy 5.0.1 (official prebuilt binaries)
+- **Hardware-accelerated video decoding (GPU)** enabled by default, with selectable decoder mode
+  - Uses VA-API on Linux, D3D11VA on Windows, and VideoToolbox on macOS; Linux requires the GPU's VA-API driver
 - **Advanced settings panel** with all scrcpy options:
   - Recording to file (MP4/MKV)
-  - Custom window title, crop region, display ID, rotation
+  - Custom window title, crop region, display ID, orientation
   - Input modes: prefer-text, mouse binding, OTG
   - Audio/video toggles, stay-awake
 - **Auto-detect window close** — Button state resets when scrcpy window is closed
@@ -127,17 +129,21 @@ sudo apt-get install -y \
   libwebkit2gtk-4.1-dev librsvg2-dev patchelf \
   libssl-dev libgtk-3-dev libayatana-appindicator3-dev
 
-# For building scrcpy from source:
+# Optional: only needed if you build scrcpy from source locally.
+# CI uses the official prebuilt scrcpy 5.0.1 release instead.
 sudo apt-get install -y \
-  ffmpeg libsdl2-dev libavcodec-dev libavdevice-dev \
+  ffmpeg libsdl3-dev libavcodec-dev libavdevice-dev \
   libavformat-dev libavutil-dev libswresample-dev \
-  libusb-1.0-0-dev meson ninja-build pkg-config
+  libusb-1.0-0-dev libv4l-dev libdrm-dev meson ninja-build pkg-config
 ```
+
+> Ubuntu 22.04 does not package SDL3. Use the official prebuilt scrcpy release
+> (as CI does) or build SDL3 from source if you need to compile scrcpy locally.
 
 ### macOS
 
 ```bash
-brew install ffmpeg sdl2 meson pkg-config libusb
+brew install ffmpeg sdl3 meson pkg-config libusb
 ```
 
 ### Build Steps
@@ -199,7 +205,7 @@ DroidLink
 | **Frontend** | React 19, TypeScript, Tailwind CSS 4, Radix UI, Zustand, react-i18next |
 | **Backend** | Rust, Tauri v2, tokio, rusqlite, serde |
 | **Android** | Kotlin, Android SDK 34, Gradle |
-| **Screen Mirror** | scrcpy 3.1 (built from source on Linux/macOS, pre-built on Windows) |
+| **Screen Mirror** | scrcpy 5.0.1 (official prebuilt binaries, hardware decoding) |
 | **ADB** | Google platform-tools (bundled) |
 | **Build** | Vite, Cargo, GitHub Actions (3-platform CI) |
 
