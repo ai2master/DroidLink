@@ -41,6 +41,11 @@ pub struct ScrcpyOptions {
     pub max_size: u32,         // 最大分辨率 (0=不限) / Max dimension (0=no limit)
     pub bit_rate: u32,         // 视频码率 bps / Video bit rate in bps
     pub max_fps: u32,          // 最大帧率 (0=不限) / Max FPS (0=no limit)
+    /// 硬件视频解码模式 / Hardware video decoding mode
+    /// auto/disabled/vaapi/d3d11va/videotoolbox；None 使用 scrcpy 默认值 (5.0+ 为 auto)
+    /// auto/disabled/vaapi/d3d11va/videotoolbox; None uses scrcpy's default (auto on 5.0+)
+    #[serde(default)]
+    pub hwdec: Option<String>,
     pub borderless: bool,      // 无边框窗口 / Borderless window
     pub always_on_top: bool,   // 窗口置顶 / Keep window on top
     pub fullscreen: bool,      // 全屏启动 / Start in fullscreen
@@ -53,7 +58,7 @@ pub struct ScrcpyOptions {
     pub window_title: Option<String>,
     pub crop: Option<String>,  // 裁剪 "width:height:x:y" / Crop format
     pub display_id: Option<u32>,
-    pub rotation: Option<u32>, // 旋转 0/1/2/3
+    pub rotation: Option<u32>, // 旋转角度 0/90/180/270 / Rotation in degrees
 
     // ========== 触摸屏传递选项 ==========
     // ========== Touch screen passthrough options ==========
@@ -118,6 +123,7 @@ impl Default for ScrcpyOptions {
             max_size: 1920,
             bit_rate: 8_000_000,
             max_fps: 0,
+            hwdec: None,
             borderless: false,
             always_on_top: false,
             fullscreen: false,
@@ -219,6 +225,23 @@ impl ScrcpyManager {
         if opts.max_fps > 0 {
             cmd.arg("--max-fps").arg(opts.max_fps.to_string());
         }
+        if let Some(ref hwdec) = opts.hwdec {
+            let mode = hwdec.trim();
+            match mode {
+                "" => {}
+                // scrcpy 5.0+ 支持硬件解码；默认 auto，显式指定可覆盖。
+                // scrcpy 5.0+ supports hardware decoding; default is auto, explicit mode overrides it.
+                "auto" | "disabled" | "vaapi" | "d3d11va" | "videotoolbox" => {
+                    cmd.arg("--hwdec").arg(mode);
+                }
+                _ => {
+                    return Err(ScrcpyError::StartFailed(format!(
+                        "Invalid hardware decoding mode: {}",
+                        mode
+                    )));
+                }
+            }
+        }
 
         // 窗口选项 / Window options
         if opts.borderless {
@@ -304,8 +327,19 @@ impl ScrcpyManager {
         if let Some(display) = opts.display_id {
             cmd.arg("--display-id").arg(display.to_string());
         }
-        if let Some(rot) = opts.rotation {
-            cmd.arg("--rotation").arg(rot.to_string());
+        match opts.rotation {
+            // scrcpy 3.0+ 移除了 --rotation，改用 --orientation（角度制）。
+            // scrcpy 3.0+ removed --rotation; use --orientation (degrees).
+            Some(rot @ (0 | 90 | 180 | 270)) => {
+                cmd.arg("--orientation").arg(rot.to_string());
+            }
+            Some(rot) => {
+                return Err(ScrcpyError::StartFailed(format!(
+                    "Invalid orientation: {} (expected 0, 90, 180 or 270)",
+                    rot
+                )));
+            }
+            None => {}
         }
 
         log::info!("scrcpy 二进制路径 / scrcpy binary path: {}", binary_path);

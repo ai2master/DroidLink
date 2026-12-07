@@ -323,68 +323,57 @@ jobs:
           src-tauri/resources/adb/adb$([ "${{ matrix.target }}" == "windows" ] && echo ".exe") version || (echo "ERROR: ADB binary verification failed" && exit 1)
           ls -lah src-tauri/resources/adb/
 
-      - name: Build scrcpy from source
+      - name: Download scrcpy
         shell: bash
         run: |
-          SCRCPY_VERSION="3.1"
+          # Official scrcpy release bundles include the required SDL3/FFmpeg
+          # libraries and the matching scrcpy-server. This also avoids requiring
+          # SDL3 packages that Ubuntu 22.04 does not provide.
+          SCRCPY_VERSION="5.0.1"
           mkdir -p src-tauri/resources/scrcpy
-
-          # Clone scrcpy source (pinned to specific release tag)
-          git clone --depth 1 --branch "v${SCRCPY_VERSION}" https://github.com/Genymobile/scrcpy.git /tmp/scrcpy-src
-          echo "scrcpy source cloned at tag v${SCRCPY_VERSION}, commit: $(cd /tmp/scrcpy-src && git rev-parse HEAD)"
+          ARCHIVE=""
+          EXPECTED_SHA256=""
 
           if [ "${{ matrix.target }}" == "linux" ]; then
-            sudo apt-get install -y \
-              ffmpeg libsdl2-dev libavcodec-dev libavdevice-dev \
-              libavformat-dev libavutil-dev libswresample-dev \
-              libusb-1.0-0-dev meson ninja-build pkg-config
-            cd /tmp/scrcpy-src
-            meson setup build --buildtype=release -Dcompile_server=false
-            ninja -C build
-            cp build/app/scrcpy $GITHUB_WORKSPACE/src-tauri/resources/scrcpy/scrcpy
-            chmod +x $GITHUB_WORKSPACE/src-tauri/resources/scrcpy/scrcpy
-
+            ARCHIVE="scrcpy-linux-x86_64-v${SCRCPY_VERSION}.tar.gz"
+            EXPECTED_SHA256="9f969d30cc574816077edecda65719c1c70b0aee1df1ba5fa00779ac07b8fd6e"
           elif [ "${{ matrix.target }}" == "macos" ]; then
-            brew install ffmpeg sdl2 meson pkg-config libusb
-            cd /tmp/scrcpy-src
-            meson setup build --buildtype=release -Dcompile_server=false
-            ninja -C build
-            cp build/app/scrcpy $GITHUB_WORKSPACE/src-tauri/resources/scrcpy/scrcpy
-            chmod +x $GITHUB_WORKSPACE/src-tauri/resources/scrcpy/scrcpy
-
-          elif [ "${{ matrix.target }}" == "windows" ]; then
-            # On Windows, download pre-built scrcpy release (building from source on Windows CI is very complex)
-            curl -L --fail -o /tmp/scrcpy-win.zip "https://github.com/Genymobile/scrcpy/releases/download/v${SCRCPY_VERSION}/scrcpy-win64-v${SCRCPY_VERSION}.zip"
-            echo "0c05ea395d95cfe36bee974eeb435a3db87ea5594ff738370d5dc3068a9538ca  /tmp/scrcpy-win.zip" > /tmp/scrcpy-win.sha256
-            if command -v sha256sum >/dev/null 2>&1; then
-              sha256sum -c /tmp/scrcpy-win.sha256
+            if [ "$(uname -m)" == "arm64" ]; then
+              ARCHIVE="scrcpy-macos-aarch64-v${SCRCPY_VERSION}.tar.gz"
+              EXPECTED_SHA256="33611e51977a8289e2e124b220f727895181ef2eb9060e0987a4dc2db9cf0d6b"
             else
-              shasum -a 256 -c /tmp/scrcpy-win.sha256
+              ARCHIVE="scrcpy-macos-x86_64-v${SCRCPY_VERSION}.tar.gz"
+              EXPECTED_SHA256="31a5467a9e907f162b093267cbbab1276b15c6e709c2ea8159566a8d165beb50"
             fi
-            unzip -q /tmp/scrcpy-win.zip -d /tmp/scrcpy-win
-            cp /tmp/scrcpy-win/scrcpy-win64-v${SCRCPY_VERSION}/scrcpy.exe src-tauri/resources/scrcpy/
-            cp /tmp/scrcpy-win/scrcpy-win64-v${SCRCPY_VERSION}/scrcpy-server src-tauri/resources/scrcpy/
-            # Copy required DLLs
-            for dll in /tmp/scrcpy-win/scrcpy-win64-v${SCRCPY_VERSION}/*.dll; do
+          elif [ "${{ matrix.target }}" == "windows" ]; then
+            ARCHIVE="scrcpy-win64-v${SCRCPY_VERSION}.zip"
+            EXPECTED_SHA256="b12a2c4ee8be317422451fc7dcf8ee20a71b5ea7ef9ad73ddd825a25316227a5"
+          fi
+
+          curl -L --fail -o "/tmp/${ARCHIVE}" \
+            "https://github.com/Genymobile/scrcpy/releases/download/v${SCRCPY_VERSION}/${ARCHIVE}"
+          echo "${EXPECTED_SHA256}  /tmp/${ARCHIVE}" > /tmp/scrcpy-release.sha256
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum -c /tmp/scrcpy-release.sha256
+          else
+            shasum -a 256 -c /tmp/scrcpy-release.sha256
+          fi
+
+          mkdir -p /tmp/scrcpy-release
+          if [ "${{ matrix.target }}" == "windows" ]; then
+            unzip -q "/tmp/${ARCHIVE}" -d /tmp/scrcpy-release
+            cp "/tmp/scrcpy-release/scrcpy-win64-v${SCRCPY_VERSION}/scrcpy.exe" src-tauri/resources/scrcpy/
+            cp "/tmp/scrcpy-release/scrcpy-win64-v${SCRCPY_VERSION}/scrcpy-server" src-tauri/resources/scrcpy/
+            for dll in "/tmp/scrcpy-release/scrcpy-win64-v${SCRCPY_VERSION}"/*.dll; do
               cp "$dll" src-tauri/resources/scrcpy/ 2>/dev/null || true
             done
-          fi
-
-          ls -lah $GITHUB_WORKSPACE/src-tauri/resources/scrcpy/
-
-      - name: Download scrcpy-server
-        if: matrix.target != 'windows'
-        shell: bash
-        run: |
-          SCRCPY_VERSION="3.1"
-          curl -L --fail -o src-tauri/resources/scrcpy/scrcpy-server \
-            "https://github.com/Genymobile/scrcpy/releases/download/v${SCRCPY_VERSION}/scrcpy-server-v${SCRCPY_VERSION}"
-          echo "958f0944a62f23b1f33a16e9eb14844c1a04b882ca175a738c16d23cb22b86c0  src-tauri/resources/scrcpy/scrcpy-server" > /tmp/scrcpy-server.sha256
-          if command -v sha256sum >/dev/null 2>&1; then
-            sha256sum -c /tmp/scrcpy-server.sha256
           else
-            shasum -a 256 -c /tmp/scrcpy-server.sha256
+            tar -xzf "/tmp/${ARCHIVE}" -C /tmp/scrcpy-release --strip-components=1
+            cp /tmp/scrcpy-release/scrcpy src-tauri/resources/scrcpy/
+            cp /tmp/scrcpy-release/scrcpy-server src-tauri/resources/scrcpy/
+            chmod +x src-tauri/resources/scrcpy/scrcpy src-tauri/resources/scrcpy/scrcpy-server
           fi
+
           ls -lah src-tauri/resources/scrcpy/
 
       - name: Build Tauri app
