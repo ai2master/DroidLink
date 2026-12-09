@@ -135,26 +135,26 @@ class ClipboardActivity : Activity() {
             }
 
             if (text != null) {
-                File(outputPath).writeText(text, Charsets.UTF_8)
+                ClipboardFiles.writeTextDurably(File(outputPath), text)
                 Log.i(TAG, "Clipboard read and written to $outputPath (${text.length} chars)")
             } else {
                 // Clipboard is empty (no text content) - write CLIPBOARD_EMPTY marker
                 // This is distinct from CLIPBOARD_ACCESS_DENIED (SecurityException)
-                File(outputPath).writeText("CLIPBOARD_EMPTY", Charsets.UTF_8)
+                ClipboardFiles.writeTextDurably(File(outputPath), "CLIPBOARD_EMPTY")
                 Log.i(TAG, "Clipboard is empty, wrote CLIPBOARD_EMPTY marker to $outputPath")
             }
         } catch (e: SecurityException) {
             // Actual access denied by Android security policy
             Log.e(TAG, "Clipboard access denied by security policy", e)
             try {
-                File(outputPath).writeText("CLIPBOARD_ACCESS_DENIED", Charsets.UTF_8)
+                ClipboardFiles.writeTextDurably(File(outputPath), "CLIPBOARD_ACCESS_DENIED")
             } catch (writeError: Exception) {
                 Log.e(TAG, "Error writing access denied marker", writeError)
             }
         } catch (e: Exception) {
             Log.e(TAG, "Error reading clipboard", e)
             try {
-                File(outputPath).writeText("CLIPBOARD_READ_ERROR", Charsets.UTF_8)
+                ClipboardFiles.writeTextDurably(File(outputPath), "CLIPBOARD_READ_ERROR")
             } catch (writeError: Exception) {
                 Log.e(TAG, "Error writing error marker", writeError)
             }
@@ -206,7 +206,7 @@ class ClipboardActivity : Activity() {
     }
 
     private fun isAllowedTempPath(path: String): Boolean {
-        return path.startsWith("/data/local/tmp/") && !path.contains("..")
+        return ClipboardFiles.isAllowedPath(path)
     }
 
     override fun onDestroy() {

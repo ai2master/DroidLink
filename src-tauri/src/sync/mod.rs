@@ -9,8 +9,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thiserror::Error;
+use uuid::Uuid;
 
 const POLL_INTERVAL_SECS: u64 = 5;
+const COMPANION_PENDING: &str = "__DROIDLINK_PENDING__";
 // A full scan also catches deletions, which change cursors cannot detect.
 const FORCE_FULL_SYNC_SECS: u64 = 300;
 const TEMP_DIR: &str = "/data/local/tmp";
@@ -74,6 +76,7 @@ struct SyncHandle {
 pub struct SyncEngine {
     db: Arc<Database>,
     active_syncs: Arc<Mutex<HashMap<String, SyncHandle>>>,
+    sync_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     event_tx: Arc<Mutex<Option<Sender<SyncEvent>>>>,
     change_cursors: Arc<Mutex<HashMap<String, i64>>>,
 }
@@ -148,9 +151,40 @@ impl SyncEngine {
         Self {
             db,
             active_syncs: Arc::new(Mutex::new(HashMap::new())),
+            sync_locks: Arc::new(Mutex::new(HashMap::new())),
             event_tx: Arc::new(Mutex::new(None)),
             change_cursors: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    fn sync_lock(&self, serial: &str, data_type: &str) -> Arc<Mutex<()>> {
+        let key = format!("{}:{}", serial, data_type);
+        let mut locks = self.sync_locks.lock();
+        locks.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
+    }
+
+    fn data_type_enabled(&self, data_type: &str) -> bool {
+        let key = match data_type {
+            "contacts" => "sync_contacts",
+            "messages" => "sync_messages",
+            "call_logs" => "sync_call_logs",
+            _ => return false,
+        };
+        self.db.get_setting(key).ok().flatten().map(|v| v != "false").unwrap_or(true)
+    }
+
+    fn validate_deletion_count(data_type: &str, deletions: usize, existing: usize) -> Result<()> {
+        if deletions == 0 || existing == 0 {
+            return Ok(());
+        }
+        let max_allowed = (existing / 4).max(5);
+        if deletions > max_allowed {
+            return Err(SyncError::IncompleteSnapshot(format!(
+                "{} query would delete {}/{} local rows; preserved local data",
+                data_type, deletions, existing
+            )));
+        }
+        Ok(())
     }
 
     pub fn set_event_sender(&self, tx: Sender<SyncEvent>) {
@@ -184,6 +218,7 @@ impl SyncEngine {
         let serial_for_insert = serial_owned.clone();
         let db = self.db.clone();
         let event_tx = self.event_tx.clone();
+        let sync_locks = self.sync_locks.clone();
 
         std::thread::spawn(move || {
             let serial = serial_owned;
@@ -199,6 +234,7 @@ impl SyncEngine {
             let engine = SyncEngine {
                 db: db.clone(),
                 active_syncs: Arc::new(Mutex::new(HashMap::new())),
+                sync_locks: sync_locks.clone(),
                 event_tx: event_tx.clone(),
                 change_cursors: Arc::new(Mutex::new(HashMap::new())),
             };
@@ -285,6 +321,7 @@ impl SyncEngine {
         let serial = serial.to_string();
         let db = self.db.clone();
         let event_tx = self.event_tx.clone();
+        let sync_locks = self.sync_locks.clone();
         let data_type = data_type.map(|s| s.to_string());
         let has_companion = Self::check_companion(&serial);
 
@@ -292,6 +329,7 @@ impl SyncEngine {
             let engine = SyncEngine {
                 db,
                 active_syncs: Arc::new(Mutex::new(HashMap::new())),
+                sync_locks,
                 event_tx,
                 change_cursors: Arc::new(Mutex::new(HashMap::new())),
             };
@@ -314,6 +352,13 @@ impl SyncEngine {
     }
 
     fn sync_contacts_blocking(&self, serial: &str, has_companion: bool) -> Result<u64> {
+        if !self.data_type_enabled("contacts") {
+            info!("contacts sync disabled by settings for {}", serial);
+            return Ok(0);
+        }
+        let lock = self.sync_lock(serial, "contacts");
+        let _guard = lock.lock();
+        let _ = self.db.update_sync_state(serial, "contacts", "syncing", 0, None);
         self.send_event(SyncEvent::Started {
             serial: serial.to_string(),
             data_type: "contacts".to_string(),
@@ -323,6 +368,7 @@ impl SyncEngine {
 
         match result {
             Ok(count) => {
+                let _ = self.db.update_sync_state(serial, "contacts", "completed", count as i64, None);
                 self.send_event(SyncEvent::Completed {
                     serial: serial.to_string(),
                     data_type: "contacts".to_string(),
@@ -331,6 +377,7 @@ impl SyncEngine {
                 Ok(count)
             }
             Err(e) => {
+                let _ = self.db.update_sync_state(serial, "contacts", "error", 0, Some(&e.to_string()));
                 self.send_event(SyncEvent::Error {
                     serial: serial.to_string(),
                     data_type: "contacts".to_string(),
@@ -371,6 +418,7 @@ impl SyncEngine {
                 "contacts query returned no rows; local contacts were preserved".to_string(),
             ));
         }
+        let existing_count = existing_map.len();
 
         for (idx, contact_with_hash) in contacts.iter().enumerate() {
             let needs_update = if let Some(existing) = existing_map.get(&contact_with_hash.id) {
@@ -412,6 +460,7 @@ impl SyncEngine {
             }
         }
 
+        Self::validate_deletion_count("contacts", existing_map.len(), existing_count)?;
         for (contact_id, _) in existing_map {
             self.db.delete_contact(serial, &contact_id)
                 .map_err(|e| SyncError::Database(e.to_string()))?;
@@ -422,6 +471,13 @@ impl SyncEngine {
     }
 
     fn sync_messages_blocking(&self, serial: &str, has_companion: bool) -> Result<u64> {
+        if !self.data_type_enabled("messages") {
+            info!("messages sync disabled by settings for {}", serial);
+            return Ok(0);
+        }
+        let lock = self.sync_lock(serial, "messages");
+        let _guard = lock.lock();
+        let _ = self.db.update_sync_state(serial, "messages", "syncing", 0, None);
         self.send_event(SyncEvent::Started {
             serial: serial.to_string(),
             data_type: "messages".to_string(),
@@ -431,6 +487,7 @@ impl SyncEngine {
 
         match result {
             Ok(count) => {
+                let _ = self.db.update_sync_state(serial, "messages", "completed", count as i64, None);
                 self.send_event(SyncEvent::Completed {
                     serial: serial.to_string(),
                     data_type: "messages".to_string(),
@@ -439,6 +496,7 @@ impl SyncEngine {
                 Ok(count)
             }
             Err(e) => {
+                let _ = self.db.update_sync_state(serial, "messages", "error", 0, Some(&e.to_string()));
                 self.send_event(SyncEvent::Error {
                     serial: serial.to_string(),
                     data_type: "messages".to_string(),
@@ -478,6 +536,7 @@ impl SyncEngine {
                 "messages query returned no rows; local messages were preserved".to_string(),
             ));
         }
+        let existing_count = existing_map.len();
 
         for (idx, msg_with_hash) in messages.iter().enumerate() {
             let needs_update = if let Some(existing) = existing_map.get(&msg_with_hash.id) {
@@ -516,6 +575,7 @@ impl SyncEngine {
             }
         }
 
+        Self::validate_deletion_count("messages", existing_map.len(), existing_count)?;
         for (msg_id, _) in existing_map {
             self.db.delete_message(serial, &msg_id)
                 .map_err(|e| SyncError::Database(e.to_string()))?;
@@ -526,6 +586,13 @@ impl SyncEngine {
     }
 
     fn sync_call_logs_blocking(&self, serial: &str, has_companion: bool) -> Result<u64> {
+        if !self.data_type_enabled("call_logs") {
+            info!("call_logs sync disabled by settings for {}", serial);
+            return Ok(0);
+        }
+        let lock = self.sync_lock(serial, "call_logs");
+        let _guard = lock.lock();
+        let _ = self.db.update_sync_state(serial, "call_logs", "syncing", 0, None);
         self.send_event(SyncEvent::Started {
             serial: serial.to_string(),
             data_type: "call_logs".to_string(),
@@ -535,6 +602,7 @@ impl SyncEngine {
 
         match result {
             Ok(count) => {
+                let _ = self.db.update_sync_state(serial, "call_logs", "completed", count as i64, None);
                 self.send_event(SyncEvent::Completed {
                     serial: serial.to_string(),
                     data_type: "call_logs".to_string(),
@@ -543,6 +611,7 @@ impl SyncEngine {
                 Ok(count)
             }
             Err(e) => {
+                let _ = self.db.update_sync_state(serial, "call_logs", "error", 0, Some(&e.to_string()));
                 self.send_event(SyncEvent::Error {
                     serial: serial.to_string(),
                     data_type: "call_logs".to_string(),
@@ -582,6 +651,7 @@ impl SyncEngine {
                 "call log query returned no rows; local call logs were preserved".to_string(),
             ));
         }
+        let existing_count = existing_map.len();
 
         for (idx, log_with_hash) in call_logs.iter().enumerate() {
             let needs_update = if let Some(existing) = existing_map.get(&log_with_hash.id) {
@@ -617,6 +687,7 @@ impl SyncEngine {
             }
         }
 
+        Self::validate_deletion_count("call_logs", existing_map.len(), existing_count)?;
         for (log_id, _) in existing_map {
             self.db.delete_call_log(serial, &log_id)
                 .map_err(|e| SyncError::Database(e.to_string()))?;
@@ -636,8 +707,8 @@ impl SyncEngine {
         // The companion runs as an app UID and cannot create files in
         // /data/local/tmp. The shell pre-creates the file with world write access.
         adb::shell(serial, &format!(
-            "echo -n '__DROIDLINK_PENDING__' > '{}' && chmod 666 '{}'",
-            device_path, device_path
+            "echo -n '{}' > '{}' && chmod 666 '{}'",
+            COMPANION_PENDING, device_path, device_path
         )).map_err(|e| SyncError::Adb(e.to_string()))?;
 
         let cmd = format!(
@@ -649,16 +720,14 @@ impl SyncEngine {
         );
         let _ = adb::shell(serial, &cmd).map_err(|e| SyncError::Adb(e.to_string()))?;
 
-        std::thread::sleep(Duration::from_millis(300));
-
-        // Read result directly via adb shell cat
-        let content = adb::shell(serial, &format!("cat '{}' 2>/dev/null", device_path))
-            .map_err(|e| SyncError::Adb(e.to_string()))?;
+        let content = match Self::wait_for_companion_output(serial, &device_path) {
+            Ok(content) => content,
+            Err(e) => {
+                debug!("Change query timed out: {}", e);
+                return Ok(true);
+            }
+        };
         let _ = adb::shell(serial, &format!("rm -f '{}' 2>/dev/null", device_path));
-
-        if content.trim().is_empty() {
-            return Ok(true); // Assume changes if empty
-        }
 
         match serde_json::from_str::<ChangeSummary>(content.trim()) {
             Ok(changes) => Ok(changes.contacts > 0 || changes.messages > 0 || changes.call_logs > 0),
@@ -666,11 +735,32 @@ impl SyncEngine {
         }
     }
 
+    fn wait_for_companion_output(serial: &str, device_path: &str) -> Result<String> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let content = adb::shell(serial, &format!("cat '{}' 2>/dev/null", device_path))
+                .map_err(|e| SyncError::Adb(e.to_string()))?;
+            let trimmed = content.trim();
+            if !trimmed.is_empty()
+                && trimmed != COMPANION_PENDING
+                && serde_json::from_str::<serde_json::Value>(trimmed).is_ok()
+            {
+                return Ok(content);
+            }
+            if Instant::now() >= deadline {
+                return Err(SyncError::Adb(format!(
+                    "Timed out waiting for companion output at {}", device_path
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
     fn fetch_via_companion_adb(serial: &str, action: &str, data_type: &str) -> Result<String> {
         let device_path = format!("{}/.droidlink_{}.json", TEMP_DIR, data_type);
         adb::shell(serial, &format!(
-            "echo -n '__DROIDLINK_PENDING__' > '{}' && chmod 666 '{}'",
-            device_path, device_path
+            "echo -n '{}' > '{}' && chmod 666 '{}'",
+            COMPANION_PENDING, device_path, device_path
         )).map_err(|e| SyncError::Adb(e.to_string()))?;
 
         let cmd = format!(
@@ -681,18 +771,18 @@ impl SyncEngine {
         );
         adb::shell(serial, &cmd).map_err(|e| SyncError::Adb(e.to_string()))?;
 
-        // Wait for companion to write the file
-        std::thread::sleep(Duration::from_millis(500));
+        let _content = Self::wait_for_companion_output(serial, &device_path)?;
 
-        // Pull via adb (pure USB)
+        // Pull via adb (pure USB) to a unique local file.
         let temp_dir = std::env::temp_dir();
-        let local_path = temp_dir.join(format!(".droidlink_{}.json", data_type));
-        adb::pull(serial, &device_path, &local_path.to_string_lossy())
+        let local_path = temp_dir.join(format!(
+            ".droidlink_{}_{}.json", data_type, Uuid::new_v4()
+        ));
+        adb::pull(serial, &device_path, local_path.to_string_lossy().as_ref())
             .map_err(|e| SyncError::Adb(e.to_string()))?;
 
         let content = std::fs::read_to_string(&local_path)?;
 
-        // Clean up
         let _ = std::fs::remove_file(&local_path);
         let _ = adb::shell(serial, &format!("rm -f '{}' 2>/dev/null", device_path));
 

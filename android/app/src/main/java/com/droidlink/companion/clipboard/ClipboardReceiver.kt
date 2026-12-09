@@ -95,6 +95,10 @@ class ClipboardReceiver : BroadcastReceiver() {
     private fun handleGetClipboard(clipboardManager: ClipboardManager, intent: Intent) {
         val outputPath = intent.getStringExtra("output_path")
             ?: "/data/local/tmp/.droidlink_clipboard_out"
+        if (!ClipboardFiles.isAllowedPath(outputPath)) {
+            Log.e(TAG, "Rejected output path: $outputPath")
+            return
+        }
         try {
             val clipData = clipboardManager.primaryClip
             val text = if (clipData != null && clipData.itemCount > 0) {
@@ -104,24 +108,24 @@ class ClipboardReceiver : BroadcastReceiver() {
             }
 
             if (text != null) {
-                File(outputPath).writeText(text, Charsets.UTF_8)
+                ClipboardFiles.writeTextDurably(File(outputPath), text)
                 Log.i(TAG, "Clipboard written to $outputPath (${text.length} chars)")
             } else {
                 // Clipboard is empty or Android 10+ background restriction
-                File(outputPath).writeText("CLIPBOARD_EMPTY", Charsets.UTF_8)
+                ClipboardFiles.writeTextDurably(File(outputPath), "CLIPBOARD_EMPTY")
                 Log.w(TAG, "Clipboard empty or restricted, wrote CLIPBOARD_EMPTY to $outputPath")
             }
         } catch (e: SecurityException) {
             Log.e(TAG, "Clipboard access denied", e)
             try {
-                File(outputPath).writeText("CLIPBOARD_ACCESS_DENIED", Charsets.UTF_8)
+                ClipboardFiles.writeTextDurably(File(outputPath), "CLIPBOARD_ACCESS_DENIED")
             } catch (writeError: Exception) {
                 Log.e(TAG, "Error writing access denied marker", writeError)
             }
         } catch (e: Exception) {
             Log.e(TAG, "Error getting clipboard", e)
             try {
-                File(outputPath).writeText("CLIPBOARD_READ_ERROR", Charsets.UTF_8)
+                ClipboardFiles.writeTextDurably(File(outputPath), "CLIPBOARD_READ_ERROR")
             } catch (writeError: Exception) {
                 Log.e(TAG, "Error writing error marker", writeError)
             }
@@ -136,6 +140,10 @@ class ClipboardReceiver : BroadcastReceiver() {
         try {
             val filePath = intent.getStringExtra("file_path")
                 ?: "/data/local/tmp/.droidlink_clipboard"
+            if (!ClipboardFiles.isAllowedPath(filePath)) {
+                Log.e(TAG, "Rejected input path: $filePath")
+                return
+            }
 
             val file = File(filePath)
             if (!file.exists()) {
@@ -167,6 +175,10 @@ class ClipboardReceiver : BroadcastReceiver() {
     private fun handleGetClipboardToFile(clipboardManager: ClipboardManager, intent: Intent) {
         val filePath = intent.getStringExtra("file_path")
             ?: "/data/local/tmp/.droidlink_clipboard_out"
+        if (!ClipboardFiles.isAllowedPath(filePath)) {
+            Log.e(TAG, "Rejected output path: $filePath")
+            return
+        }
         try {
             val clipData = clipboardManager.primaryClip
             val text = if (clipData != null && clipData.itemCount > 0) {
@@ -176,23 +188,23 @@ class ClipboardReceiver : BroadcastReceiver() {
             }
 
             if (text != null) {
-                File(filePath).writeText(text, Charsets.UTF_8)
+                ClipboardFiles.writeTextDurably(File(filePath), text)
                 Log.i(TAG, "Clipboard written to file $filePath (${text.length} chars)")
             } else {
-                File(filePath).writeText("CLIPBOARD_EMPTY", Charsets.UTF_8)
+                ClipboardFiles.writeTextDurably(File(filePath), "CLIPBOARD_EMPTY")
                 Log.w(TAG, "Clipboard empty or restricted, wrote CLIPBOARD_EMPTY to $filePath")
             }
         } catch (e: SecurityException) {
             Log.e(TAG, "Clipboard access denied", e)
             try {
-                File(filePath).writeText("CLIPBOARD_ACCESS_DENIED", Charsets.UTF_8)
+                ClipboardFiles.writeTextDurably(File(filePath), "CLIPBOARD_ACCESS_DENIED")
             } catch (writeError: Exception) {
                 Log.e(TAG, "Error writing access denied marker", writeError)
             }
         } catch (e: Exception) {
             Log.e(TAG, "Error writing clipboard to file", e)
             try {
-                File(filePath).writeText("CLIPBOARD_READ_ERROR", Charsets.UTF_8)
+                ClipboardFiles.writeTextDurably(File(filePath), "CLIPBOARD_READ_ERROR")
             } catch (writeError: Exception) {
                 Log.e(TAG, "Error writing error marker", writeError)
             }

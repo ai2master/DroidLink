@@ -3,6 +3,7 @@ use tauri::{State, Manager};
 
 use crate::app_state::AppState;
 use crate::adb;
+use crate::db::Database;
 
 // ========== Device Commands ==========
 
@@ -208,14 +209,15 @@ pub async fn get_sync_config(state: State<'_, AppState>) -> Result<Value, String
 
 #[tauri::command]
 pub async fn set_sync_config(config: Value, state: State<'_, AppState>) -> Result<(), String> {
-    if let Value::Object(map) = config {
-        for (key, value) in map {
-            let val_str = match value {
-                Value::String(s) => s,
-                other => other.to_string(),
-            };
-            state.db.set_setting(&key, &val_str).map_err(|e| e.to_string())?;
-        }
+    let map = match config {
+        Value::Object(map) => map,
+        _ => return Err("Sync config must be a JSON object".to_string()),
+    };
+    for key in map.keys() {
+        validate_setting_key(key)?;
+    }
+    for (key, value) in map {
+        state.db.set_setting(&key, &setting_value_to_string(&value)).map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -744,6 +746,47 @@ pub async fn get_adb_info() -> Result<Value, String> {
 // ========== 设置命令 ==========
 // ========== Settings Commands ==========
 
+/// Settings that may be written from the UI or an imported settings file.
+/// Internal keys (data paths, DB schema) and arbitrary keys are rejected so a
+/// malformed import cannot corrupt startup or inject unknown configuration.
+const ALLOWED_SETTINGS: &[&str] = &[
+    "auto_sync",
+    "folder_auto_sync",
+    "sync_contacts",
+    "sync_messages",
+    "sync_call_logs",
+    "version_history_days",
+    "clipboard_sync",
+    "scrcpy_max_size",
+    "scrcpy_bit_rate",
+    "block_push_to_device",
+    "language",
+];
+
+/// Tool selection keys are written through `update_tool_paths`, but must also
+/// survive an export/import round-trip.
+const IMPORTABLE_TOOL_SETTINGS: &[&str] = &[
+    "adb_source",
+    "adb_custom_path",
+    "scrcpy_source",
+    "scrcpy_custom_path",
+];
+
+fn validate_setting_key(key: &str) -> Result<(), String> {
+    if ALLOWED_SETTINGS.contains(&key) {
+        Ok(())
+    } else {
+        Err(format!("Unknown or protected setting key: {}", key))
+    }
+}
+
+fn setting_value_to_string(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
 #[tauri::command]
 pub async fn get_settings(state: State<'_, AppState>) -> Result<Value, String> {
     let settings = state.db.get_all_settings().map_err(|e| e.to_string())?;
@@ -752,15 +795,56 @@ pub async fn get_settings(state: State<'_, AppState>) -> Result<Value, String> {
 
 #[tauri::command]
 pub async fn set_settings(settings: Value, state: State<'_, AppState>) -> Result<(), String> {
-    if let Value::Object(map) = settings {
-        for (key, value) in map {
-            let val_str = match value {
-                Value::String(s) => s,
-                other => other.to_string(),
-            };
-            state.db.set_setting(&key, &val_str).map_err(|e| e.to_string())?;
+    let map = match settings {
+        Value::Object(map) => map,
+        _ => return Err("Settings must be a JSON object".to_string()),
+    };
+
+    // Validate everything before writing anything.
+    for key in map.keys() {
+        validate_setting_key(key)?;
+    }
+
+    let converted: Vec<(String, String)> = map
+        .into_iter()
+        .map(|(key, value)| (key, setting_value_to_string(&value)))
+        .collect();
+    let auto_sync = converted.iter()
+        .find(|(key, _)| key.as_str() == "auto_sync")
+        .map(|(_, value)| value.clone());
+    let folder_auto_sync = converted.iter()
+        .find(|(key, _)| key.as_str() == "folder_auto_sync")
+        .map(|(_, value)| value.clone());
+
+    for (key, val_str) in &converted {
+        state.db.set_setting(key, val_str).map_err(|e| e.to_string())?;
+    }
+
+    // Apply auto-sync toggles immediately for currently connected devices.
+    // Failures are logged rather than rejecting an otherwise valid save.
+    if auto_sync.is_some() || folder_auto_sync.is_some() {
+        if let Ok(devices) = adb::get_devices() {
+            for device in devices.iter().filter(|d| d.state == "device") {
+                if let Some(value) = &auto_sync {
+                    if value == "true" {
+                        state.sync_engine.start_sync(&device.serial);
+                    } else {
+                        state.sync_engine.stop_sync(&device.serial);
+                    }
+                }
+                if let Some(value) = &folder_auto_sync {
+                    if value == "true" {
+                        state.folder_sync.start_auto_sync(&device.serial);
+                    } else {
+                        state.folder_sync.stop_auto_sync(&device.serial);
+                    }
+                }
+            }
+        } else {
+            log::warn!("Could not enumerate devices while applying auto-sync settings");
         }
     }
+
     Ok(())
 }
 
@@ -1330,12 +1414,19 @@ fn get_bundled_companion_version_legacy(resource_dir: &std::path::Path) -> Strin
 /// 修改数据存储路径并迁移数据
 /// Change data storage path and migrate data
 #[tauri::command]
-pub async fn change_data_path(new_path: String, state: State<'_, AppState>) -> Result<Value, String> {
+pub async fn change_data_path(
+    new_path: String,
+    state: State<'_, AppState>,
+    app_handle: tauri::AppHandle,
+) -> Result<Value, String> {
     let new_path_obj = std::path::Path::new(&new_path);
 
     // Validate: new path must be a valid directory or creatable
     if new_path_obj.exists() && !new_path_obj.is_dir() {
         return Err("Target path exists but is not a directory".to_string());
+    }
+    if new_path.trim().is_empty() {
+        return Err("Target path is empty".to_string());
     }
 
     let current_path = state.db.data_path().to_path_buf();
@@ -1346,14 +1437,28 @@ pub async fn change_data_path(new_path: String, state: State<'_, AppState>) -> R
     // Create destination directory
     std::fs::create_dir_all(&new_path).map_err(|e| format!("Failed to create directory: {}", e))?;
 
-    // Refuse to copy the data directory into itself, which would recurse forever.
+    // Refuse to copy the data directory into itself or into one of its parents,
+    // either of which would recurse or overwrite the live database.
     let current_canonical = std::fs::canonicalize(&current_path)
         .map_err(|e| format!("Failed to resolve current data path: {}", e))?;
     let new_canonical = std::fs::canonicalize(&new_path)
         .map_err(|e| format!("Failed to resolve new data path: {}", e))?;
-    if new_canonical.starts_with(&current_canonical) {
-        return Err("New data path must not be inside the current data directory".to_string());
+    if new_canonical.starts_with(&current_canonical) || current_canonical.starts_with(&new_canonical) {
+        return Err("Data paths must not be nested inside each other".to_string());
     }
+
+    // Only migrate into an empty directory; merging into existing user data
+    // could silently overwrite files.
+    let mut existing = std::fs::read_dir(new_path_obj)
+        .map_err(|e| format!("Failed to inspect target directory: {}", e))?;
+    if existing.next().is_some() {
+        return Err("Target directory is not empty".to_string());
+    }
+
+    // Stop background sync before taking a consistent snapshot.
+    state.sync_engine.stop_all();
+    state.folder_sync.stop_all_auto_syncs();
+    state.folder_sync.stop_all_watching();
 
     // Flush the WAL so the copied database is self-contained.
     state.db.checkpoint().map_err(|e| format!("Failed to checkpoint database: {}", e))?;
@@ -1398,7 +1503,33 @@ pub async fn change_data_path(new_path: String, state: State<'_, AppState>) -> R
 
     // Only switch the active data path after a fully successful copy.
     if errors.is_empty() {
-        state.db.set_setting("custom_data_path", &new_path).map_err(|e| e.to_string())?;
+        let default_data_path = app_handle.path().app_data_dir()
+            .map_err(|e| format!("Failed to resolve default data directory: {}", e))?
+            .join("droidlink-data");
+        let target_is_default = match std::fs::canonicalize(&default_data_path) {
+            Ok(default_canonical) => new_canonical == default_canonical,
+            Err(_) => false,
+        };
+
+        // Startup probes the default-location DB for custom_data_path, so it
+        // must always point at the new path. Clearing it is correct when the
+        // target is the default location.
+        let marker_value = if target_is_default { "" } else { new_path.as_str() };
+        state.db.set_setting("custom_data_path", marker_value).map_err(|e| e.to_string())?;
+
+        // The copied DB must also carry the marker, otherwise a later move
+        // would be resolved from stale configuration.
+        let copied_db = Database::new(new_path_obj)
+            .map_err(|e| format!("Failed to open copied database: {}", e))?;
+        copied_db.set_setting("custom_data_path", marker_value).map_err(|e| e.to_string())?;
+
+        if current_canonical != std::fs::canonicalize(&default_data_path).unwrap_or_default()
+            && !target_is_default
+        {
+            let probe_db = Database::new(&default_data_path)
+                .map_err(|e| format!("Failed to update default database: {}", e))?;
+            probe_db.set_setting("custom_data_path", marker_value).map_err(|e| e.to_string())?;
+        }
     }
 
     Ok(serde_json::json!({
@@ -1613,10 +1744,14 @@ pub async fn import_settings(json: String, state: tauri::State<'_, AppState>) ->
     let settings: std::collections::HashMap<String, String> = serde_json::from_str(&json)
         .map_err(|e| format!("Invalid JSON: {}", e))?;
 
+    // Only import known user-facing keys. Internal keys (the live data path,
+    // DB schema markers) and unknown keys are skipped so a settings file
+    // cannot switch the data directory or inject arbitrary configuration.
     let mut count = 0u32;
     for (key, value) in &settings {
-        // 跳过内部/危险的设置键 / Skip internal/dangerous setting keys
-        if key == "db_version" || key == "data_path" {
+        if !ALLOWED_SETTINGS.contains(&key.as_str())
+            && !IMPORTABLE_TOOL_SETTINGS.contains(&key.as_str())
+        {
             continue;
         }
         state.db.set_setting(key, value).map_err(|e| e.to_string())?;

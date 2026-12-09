@@ -53,6 +53,7 @@ class CallLogProvider(private val context: Context) {
                 CallLog.Calls.DATE + " DESC"
             )
 
+            if (cursor == null) throw IllegalStateException("Call log cursor is null")
             cursor?.use {
                 val idIndex = it.getColumnIndex(CallLog.Calls._ID)
                 val numberIndex = it.getColumnIndex(CallLog.Calls.NUMBER)
@@ -86,11 +87,13 @@ class CallLogProvider(private val context: Context) {
                         )
                     } catch (e: Exception) {
                         Log.e("CallLogProvider", "Error reading call log row", e)
+                        throw IllegalStateException("Call log row read failed", e)
                     }
                 }
             }
         } catch (e: Exception) {
             Log.e("CallLogProvider", "Error querying call logs", e)
+            throw IllegalStateException("Call log query failed", e)
         } finally {
             cursor?.close()
         }
@@ -123,6 +126,7 @@ class CallLogProvider(private val context: Context) {
                 CallLog.Calls.DATE + " DESC"
             )
 
+            if (cursor == null) throw IllegalStateException("Call log cursor is null")
             cursor?.use {
                 val idIndex = it.getColumnIndex(CallLog.Calls._ID)
                 val numberIndex = it.getColumnIndex(CallLog.Calls.NUMBER)
@@ -156,11 +160,13 @@ class CallLogProvider(private val context: Context) {
                         )
                     } catch (e: Exception) {
                         Log.e("CallLogProvider", "Error reading call log row", e)
+                        throw IllegalStateException("Call log row read failed", e)
                     }
                 }
             }
         } catch (e: Exception) {
             Log.e("CallLogProvider", "Error querying changed call logs", e)
+            throw IllegalStateException("Changed call log query failed", e)
         } finally {
             cursor?.close()
         }

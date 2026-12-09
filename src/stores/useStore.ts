@@ -16,6 +16,9 @@ export interface SyncStatus {
   type: string;
   serial: string;
   dataType: string;
+  /** Normalized UI state: syncing | success | error */
+  status?: string;
+  lastSync?: string;
   itemsSynced?: number;
   current?: number;
   total?: number;
@@ -267,12 +270,15 @@ export const useStore = create<AppStore>((set, get) => ({
 
   syncStatuses: {},
   updateSyncStatus: (status) =>
-    set((state) => ({
-      syncStatuses: {
-        ...state.syncStatuses,
-        [`${status.serial}_${status.dataType}`]: status,
-      },
-    })),
+    set((state) => {
+      const key = `${status.serial}_${status.dataType}`;
+      return {
+        syncStatuses: {
+          ...state.syncStatuses,
+          [key]: { ...(state.syncStatuses[key] || {}), ...status },
+        },
+      };
+    }),
 
   settings: {},
   setSettings: (settings) => set({ settings }),
