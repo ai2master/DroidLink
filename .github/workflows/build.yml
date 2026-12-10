@@ -394,13 +394,27 @@ jobs:
         with:
           tauriScript: npx tauri
 
+      # 将各平台 bundle 汇总为扁平目录，避免 upload-artifact 保留 dmg/msi/nsis 子目录，
+      # 导致 release job 的顶层 find 漏掉 macOS/Windows 资产。
+      # Stage every platform bundle in one flat directory so upload-artifact cannot
+      # preserve dmg/msi/nsis subdirectories and silently drop those release assets.
+      - name: Stage release artifacts
+        shell: bash
+        run: |
+          mkdir -p release-artifacts
+          find src-tauri/target/release/bundle -type f \( -name "*.deb" -o -name "*.rpm" -o -name "*.AppImage" -o -name "*.msi" -o -name "*.exe" -o -name "*.dmg" \) -print0 \
+            | while IFS= read -r -d '' file; do
+                cp "$file" release-artifacts/
+              done
+          ls -lah release-artifacts/
+
       # 生成构建产物的 SHA256 校验和 / Generate SHA256 checksums for build artifacts
       - name: Generate checksums
         shell: bash
         run: |
-          cd src-tauri/target/release/bundle
+          cd release-artifacts
           echo "=== Build artifact checksums ==="
-          find . -type f \( -name "*.deb" -o -name "*.rpm" -o -name "*.AppImage" -o -name "*.msi" -o -name "*.exe" -o -name "*.dmg" \) -exec sha256sum {} \; | tee checksums-${{ matrix.target }}.txt
+          find . -maxdepth 1 -type f ! -name "checksums-*.txt" -exec sha256sum {} \; | sort | tee checksums-${{ matrix.target }}.txt
           cp checksums-${{ matrix.target }}.txt $GITHUB_WORKSPACE/checksums-${{ matrix.target }}.txt
 
       - name: Upload checksums
@@ -418,24 +432,24 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: DroidLink-linux-deb
-          path: src-tauri/target/release/bundle/deb/*.deb
-          if-no-files-found: warn
+          path: release-artifacts/*.deb
+          if-no-files-found: error
 
       - name: Upload Linux RPM
         if: matrix.target == 'linux'
         uses: actions/upload-artifact@v4
         with:
           name: DroidLink-linux-rpm
-          path: src-tauri/target/release/bundle/rpm/*.rpm
-          if-no-files-found: warn
+          path: release-artifacts/*.rpm
+          if-no-files-found: error
 
       - name: Upload Linux AppImage
         if: matrix.target == 'linux'
         uses: actions/upload-artifact@v4
         with:
           name: DroidLink-linux-appimage
-          path: src-tauri/target/release/bundle/appimage/*.AppImage
-          if-no-files-found: warn
+          path: release-artifacts/*.AppImage
+          if-no-files-found: error
 
       - name: Upload Windows artifacts
         if: matrix.target == 'windows'
@@ -443,19 +457,17 @@ jobs:
         with:
           name: DroidLink-windows
           path: |
-            src-tauri/target/release/bundle/msi/*.msi
-            src-tauri/target/release/bundle/nsis/*.exe
-          if-no-files-found: warn
+            release-artifacts/*.msi
+            release-artifacts/*.exe
+          if-no-files-found: error
 
       - name: Upload macOS artifacts
         if: matrix.target == 'macos'
         uses: actions/upload-artifact@v4
         with:
           name: DroidLink-macos
-          path: |
-            src-tauri/target/release/bundle/dmg/*.dmg
-            src-tauri/target/release/bundle/macos/*.app
-          if-no-files-found: warn
+          path: release-artifacts/*.dmg
+          if-no-files-found: error
 
   # =====================================================================
   # Release job: only for version tags, publishes the same artifacts that
