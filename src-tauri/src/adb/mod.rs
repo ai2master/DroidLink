@@ -110,10 +110,9 @@ pub fn shell_fast(serial: &str, command: &str) -> Result<String> {
 
     // 读取直到分隔符 / Read until delimiter
     let mut output = String::new();
-    let mut status: Option<i32> = None;
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
 
-    loop {
+    let status: Option<i32> = loop {
         if std::time::Instant::now() > deadline {
             // Do not re-run a command after a timeout: it may be
             // non-idempotent (rm/mv). Kill the shell and surface the error.
@@ -136,8 +135,7 @@ pub fn shell_fast(serial: &str, command: &str) -> Result<String> {
             Ok(_) => {
                 let trimmed = line.trim_end_matches('\n').trim_end_matches('\r');
                 if let Some(rest) = trimmed.strip_prefix(SHELL_DELIMITER) {
-                    status = rest.trim().parse::<i32>().ok();
-                    break;
+                    break rest.trim().parse::<i32>().ok();
                 }
                 output.push_str(&line);
             }
@@ -146,7 +144,7 @@ pub fn shell_fast(serial: &str, command: &str) -> Result<String> {
                 return Err(AdbError::CommandFailed(format!("Read from shell failed: {}", e)));
             }
         }
-    }
+    };
 
     // 去掉尾部换行 / Strip trailing newline
     if output.ends_with('\n') {

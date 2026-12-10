@@ -42,7 +42,7 @@ fn unique_device_tmp(kind: &str) -> String {
 }
 
 fn strip_line_endings(value: &str) -> &str {
-    value.trim_end_matches(|c| c == '\r' || c == '\n')
+    value.trim_end_matches(&['\r', '\n'][..])
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
