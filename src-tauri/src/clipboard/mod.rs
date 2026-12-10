@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::adb;
+use uuid::Uuid;
 
 #[derive(Error, Debug)]
 pub enum ClipboardError {
@@ -33,8 +34,16 @@ pub type ClipResult<T> = Result<T, ClipboardError>;
 /// All communication is pure ADB over USB. No TCP, no HTTP, no adb forward.
 const DEFAULT_MAX_CLIPBOARD_SIZE: usize = 10 * 1024 * 1024; // 10 MB
 const BROADCAST_MAX_SIZE: usize = 100 * 1024; // 100 KB - safe limit for intent extras
-const TEMP_CLIPBOARD_PATH: &str = "/data/local/tmp/.droidlink_clipboard";
-const TEMP_CLIPBOARD_OUT_PATH: &str = "/data/local/tmp/.droidlink_clipboard_out";
+
+/// Unique device-side temp path under /data/local/tmp. The Android receiver
+/// only accepts paths with this `.droidlink_` prefix.
+fn unique_device_tmp(kind: &str) -> String {
+    format!("/data/local/tmp/.droidlink_{}_{}", kind, Uuid::new_v4().simple())
+}
+
+fn strip_line_endings(value: &str) -> &str {
+    value.trim_end_matches(&['\r', '\n'][..])
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -417,13 +426,15 @@ fn send_via_broadcast(serial: &str, content: &str) -> ClipResult<()> {
 }
 
 fn receive_via_broadcast(serial: &str) -> ClipResult<String> {
-    let output_path = TEMP_CLIPBOARD_OUT_PATH;
+    // Per-call paths and sentinels prevent a stale response from another
+    // request being mistaken for this one.
+    let output_path = unique_device_tmp("clipboard_out");
+    let sentinel = format!("DROIDLINK_PENDING_{}", Uuid::new_v4().simple());
 
     // 同 Activity 方式一样，预创建文件（BroadcastReceiver 也以 app UID 运行）
     // Same as Activity method - pre-create file (BroadcastReceiver also runs as app UID)
-    let sentinel = "DROIDLINK_PENDING";
     let pre_create_cmd = format!(
-        "echo -n '{}' > '{}' && chmod 666 '{}'",
+        "printf '%s' '{}' > '{}' && chmod 666 '{}'",
         sentinel, output_path, output_path
     );
     let _ = adb::shell(serial, &pre_create_cmd);
@@ -450,13 +461,15 @@ fn receive_via_broadcast(serial: &str) -> ClipResult<String> {
         std::thread::sleep(poll_interval);
         let check = adb::shell(serial, &format!("cat '{}' 2>/dev/null", output_path))
             .unwrap_or_default();
-        let trimmed = check.trim();
-        if trimmed != sentinel {
+        let content = strip_line_endings(&check);
+        if content != sentinel {
+            let result = if content == "CLIPBOARD_EMPTY" {
+                Ok(String::new())
+            } else {
+                Ok(content.to_string())
+            };
             let _ = adb::shell(serial, &format!("rm -f '{}' 2>/dev/null", output_path));
-            if trimmed == "CLIPBOARD_EMPTY" {
-                return Ok(String::new());
-            }
-            return Ok(trimmed.to_string());
+            return result;
         }
     }
 
@@ -482,13 +495,13 @@ fn receive_via_broadcast(serial: &str) -> ClipResult<String> {
 /// Must pre-create the file via adb shell (as shell user) with 666 permissions,
 /// so the Activity can WRITE to the already-existing file.
 fn receive_via_activity(serial: &str) -> ClipResult<String> {
-    let output_path = TEMP_CLIPBOARD_OUT_PATH;
+    let output_path = unique_device_tmp("clipboard_out");
+    let sentinel = format!("DROIDLINK_PENDING_{}", Uuid::new_v4().simple());
 
     // 用 sentinel 值预创建文件，设置 world-writable 权限
     // Pre-create file with sentinel value and world-writable permissions
-    let sentinel = "DROIDLINK_PENDING";
     let pre_create_cmd = format!(
-        "echo -n '{}' > '{}' && chmod 666 '{}'",
+        "printf '%s' '{}' > '{}' && chmod 666 '{}'",
         sentinel, output_path, output_path
     );
     if let Err(e) = adb::shell(serial, &pre_create_cmd) {
@@ -527,10 +540,10 @@ fn receive_via_activity(serial: &str) -> ClipResult<String> {
         std::thread::sleep(poll_interval);
         let check = adb::shell(serial, &format!("cat '{}'", output_path))
             .unwrap_or_default();
-        let trimmed = check.trim();
-        if trimmed != sentinel {
+        let content = strip_line_endings(&check);
+        if content != sentinel {
             content_ready = true;
-            final_content = trimmed.to_string();
+            final_content = content.to_string();
             break;
         }
     }
@@ -569,24 +582,22 @@ fn receive_via_activity(serial: &str) -> ClipResult<String> {
 fn send_via_file_transfer(serial: &str, content: &str) -> ClipResult<()> {
     let temp_dir = std::env::temp_dir();
     // 使用唯一文件名防止竞争条件 / Use unique filename to prevent race conditions
-    let unique_id = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
+    let unique_id = Uuid::new_v4().simple();
     let local_temp = temp_dir.join(format!(".droidlink_clip_send_{}", unique_id));
+    let remote_temp = unique_device_tmp("clipboard");
     std::fs::write(&local_temp, content.as_bytes())?;
 
     // 使用闭包确保错误路径也清理临时文件 / Use closure to ensure temp file cleanup on error paths
     let result = (|| -> ClipResult<()> {
         // Push to device via adb push (pure USB transfer)
-        adb::push(serial, &local_temp.to_string_lossy(), TEMP_CLIPBOARD_PATH)?;
+        adb::push(serial, &local_temp.to_string_lossy(), &remote_temp)?;
 
         // Tell companion app to read from the file and set clipboard
         let cmd = format!(
             "am broadcast -a com.droidlink.SET_CLIPBOARD_FILE \
              --es file_path '{}' \
              -n com.droidlink.companion/.clipboard.ClipboardReceiver",
-            TEMP_CLIPBOARD_PATH
+            remote_temp
         );
         let output = adb::shell(serial, &cmd)?;
 
@@ -603,16 +614,18 @@ fn send_via_file_transfer(serial: &str, content: &str) -> ClipResult<()> {
 
     // 总是清理临时文件 / Always clean up temp file
     let _ = std::fs::remove_file(&local_temp);
+    let _ = adb::shell(serial, &format!("rm -f '{}' 2>/dev/null", remote_temp));
     result
 }
 
 #[allow(dead_code)]
 fn receive_via_file_transfer(serial: &str) -> ClipResult<String> {
+    let output_path = unique_device_tmp("clipboard_out");
     let cmd = format!(
         "am broadcast -a com.droidlink.GET_CLIPBOARD_FILE \
          --es file_path '{}' \
          -n com.droidlink.companion/.clipboard.ClipboardReceiver 2>/dev/null",
-        TEMP_CLIPBOARD_OUT_PATH
+        output_path
     );
     adb::shell(serial, &cmd)?;
 
@@ -629,14 +642,14 @@ fn receive_via_file_transfer(serial: &str) -> ClipResult<String> {
 
     // 使用闭包确保错误路径也清理临时文件 / Use closure to ensure temp file cleanup on error paths
     let result = (|| -> ClipResult<String> {
-        adb::pull(serial, TEMP_CLIPBOARD_OUT_PATH, &local_temp.to_string_lossy())?;
+        adb::pull(serial, &output_path, &local_temp.to_string_lossy())?;
         let content = std::fs::read_to_string(&local_temp)?;
         Ok(content)
     })();
 
     // 总是清理临时文件 (本地 + 设备端) / Always clean up temp files (local + device)
     let _ = std::fs::remove_file(&local_temp);
-    let _ = adb::shell(serial, &format!("rm -f '{}' 2>/dev/null", TEMP_CLIPBOARD_OUT_PATH));
+    let _ = adb::shell(serial, &format!("rm -f '{}' 2>/dev/null", output_path));
 
     result
 }
@@ -647,24 +660,22 @@ fn receive_via_file_transfer(serial: &str) -> ClipResult<String> {
 fn send_via_activity(serial: &str, content: &str) -> ClipResult<()> {
     let temp_dir = std::env::temp_dir();
     // 使用唯一文件名防止竞争条件 / Use unique filename to prevent race conditions
-    let unique_id = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
+    let unique_id = Uuid::new_v4().simple();
     let local_temp = temp_dir.join(format!(".droidlink_clip_act_{}", unique_id));
+    let remote_temp = unique_device_tmp("clipboard");
     std::fs::write(&local_temp, content.as_bytes())?;
 
     // 使用闭包确保错误路径也清理临时文件 / Use closure to ensure temp file cleanup on error paths
     let result = (|| -> ClipResult<()> {
         // Push to device via adb push (pure USB transfer)
-        adb::push(serial, &local_temp.to_string_lossy(), TEMP_CLIPBOARD_PATH)?;
+        adb::push(serial, &local_temp.to_string_lossy(), &remote_temp)?;
 
         // Launch the transparent ClipboardActivity with SET action
         let cmd = format!(
             "am start -n com.droidlink.companion/.clipboard.ClipboardActivity \
              --es action SET \
              --es input_path '{}'",
-            TEMP_CLIPBOARD_PATH
+            remote_temp
         );
         let output = adb::shell(serial, &cmd)?;
 
@@ -687,7 +698,7 @@ fn send_via_activity(serial: &str, content: &str) -> ClipResult<()> {
 
     // 总是清理临时文件 (本地 + 设备端) / Always clean up temp files (local + device)
     let _ = std::fs::remove_file(&local_temp);
-    let _ = adb::shell(serial, &format!("rm -f '{}' 2>/dev/null", TEMP_CLIPBOARD_PATH));
+    let _ = adb::shell(serial, &format!("rm -f '{}' 2>/dev/null", remote_temp));
 
     result
 }

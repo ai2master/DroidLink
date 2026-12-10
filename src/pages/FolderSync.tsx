@@ -306,6 +306,10 @@ export default function FolderSync() {
           '# Lines starting with ! un-ignore (force include)\n' +
           '# Lines starting with # are comments\n' +
           '#\n' +
+          '# DroidLink artifacts (never sync these):\n' +
+          '*.sync-conflict-*\n' +
+          '*.droidlink_temp\n' +
+          '#\n' +
           '# Examples:\n' +
           '# *.tmp\n' +
           '# node_modules/\n' +

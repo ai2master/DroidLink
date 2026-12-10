@@ -57,6 +57,10 @@ pub enum FolderSyncError {
     TransferInterrupted(String),
     #[error("Folder sync completed with errors: {0}")]
     PartialFailure(String),
+    #[error("Folder sync is already running for pair: {0}")]
+    AlreadyRunning(String),
+    #[error("Refusing incomplete snapshot: {0}")]
+    IncompleteSnapshot(String),
 }
 
 pub type Result<T> = std::result::Result<T, FolderSyncError>;
@@ -175,6 +179,10 @@ impl IgnorePatterns {
         p.add("Thumbs.db", false);
         p.add("desktop.ini", false);
         p.add(".Trash-*", false);
+        // Syncthing-style conflict copies and in-flight verified transfers
+        // must never be synced back to the other side.
+        p.add("*.sync-conflict-*", false);
+        p.add("*.droidlink_temp", false);
 
         let ignore_file = path.join(IGNORE_FILE_NAME);
         if let Ok(content) = std::fs::read_to_string(&ignore_file) {
@@ -296,7 +304,20 @@ pub struct FolderSync {
     db: Arc<Database>,
     active_watches: Arc<Mutex<HashMap<String, WatchHandle>>>,
     active_auto_syncs: Arc<Mutex<HashMap<String, AutoSyncHandle>>>,
+    active_syncs: Arc<Mutex<HashSet<String>>>,
     event_tx: Option<Sender<FolderSyncEvent>>,
+}
+
+/// Releases a pair id from `active_syncs` even when `sync_pair` exits early.
+struct ActiveSyncGuard {
+    active: Arc<Mutex<HashSet<String>>>,
+    pair_id: String,
+}
+
+impl Drop for ActiveSyncGuard {
+    fn drop(&mut self) {
+        self.active.lock().remove(&self.pair_id);
+    }
 }
 
 impl FolderSync {
@@ -305,6 +326,7 @@ impl FolderSync {
             db,
             active_watches: Arc::new(Mutex::new(HashMap::new())),
             active_auto_syncs: Arc::new(Mutex::new(HashMap::new())),
+            active_syncs: Arc::new(Mutex::new(HashSet::new())),
             event_tx: None,
         }
     }
@@ -513,10 +535,12 @@ impl FolderSync {
         }
 
         info!("Recovering {} interrupted transfers for device {}", entries.len(), serial);
+        let pairs = self.db.get_folder_sync_pairs(None)
+            .map_err(|e| FolderSyncError::DatabaseError(e.to_string()))?;
         let mut result = RecoveryResult { recovered: 0, failed: 0, errors: Vec::new() };
 
         for entry in &entries {
-            // Clean up any leftover temp files first
+            // Clean up any leftover temp files before retrying.
             if let Some(ref temp) = entry.temp_path {
                 if entry.direction == "push" {
                     let _ = adb::delete_path(serial, temp);
@@ -525,19 +549,58 @@ impl FolderSync {
                 }
             }
 
-            // Mark entry as pending for retry on next sync.
-            // We cannot fully re-derive local/remote paths here without the sync pair context,
-            // but the next sync_pair() call will detect these files as out-of-sync and re-transfer
-            // them using verified_push/verified_pull with fresh journal entries.
-            let _ = self.db.update_transfer_status(&entry.id, "failed", Some("Marked for retry by recovery"));
-            let retry_result: std::result::Result<(), FolderSyncError> =
-                Err(FolderSyncError::TransferInterrupted("Will retry on next sync".to_string()));
+            let pair = match pairs.iter().find(|p| p.id == entry.pair_id) {
+                Some(p) => p,
+                None => {
+                    result.failed += 1;
+                    result.errors.push(format!("{}: sync pair {} no longer exists", entry.file_path, entry.pair_id));
+                    continue;
+                }
+            };
+
+            let retry_result = if entry.direction == "push" {
+                let local_path = Path::new(&pair.local_path).join(&entry.file_path);
+                if !local_path.is_file() {
+                    Err(FolderSyncError::InvalidPath(format!(
+                        "local source missing: {}", local_path.display()
+                    )))
+                } else {
+                    self.verified_push(
+                        serial,
+                        local_path.to_string_lossy().as_ref(),
+                        &entry.final_path,
+                        &entry.pair_id,
+                        &entry.file_path,
+                        entry.file_size.max(0) as u64,
+                    )
+                }
+            } else if entry.direction == "pull" {
+                let remote_path = format!(
+                    "{}/{}", pair.remote_path.trim_end_matches('/'), entry.file_path
+                );
+                self.verified_pull(
+                    serial,
+                    &remote_path,
+                    &entry.final_path,
+                    &entry.pair_id,
+                    &entry.file_path,
+                    entry.file_size.max(0) as u64,
+                )
+            } else {
+                Err(FolderSyncError::TransferInterrupted(format!(
+                    "unknown transfer direction: {}", entry.direction
+                )))
+            };
 
             match retry_result {
-                Ok(_) => result.recovered += 1,
+                Ok(_) => {
+                    let _ = self.db.update_transfer_status(&entry.id, "superseded", Some("recovered successfully"));
+                    result.recovered += 1;
+                }
                 Err(e) => {
                     result.failed += 1;
                     result.errors.push(format!("{}: {}", entry.file_path, e));
+                    let _ = self.db.update_transfer_status(&entry.id, "failed", Some(&format!("Recovery failed: {}", e)));
                 }
             }
         }
@@ -551,7 +614,13 @@ impl FolderSync {
 
     fn scan_local_directory(local_path: &Path, ignore: &IgnorePatterns) -> Result<HashMap<String, LocalFileInfo>> {
         let mut files = HashMap::new();
-        for entry in WalkDir::new(local_path).follow_links(false).into_iter().filter_map(|e| e.ok()) {
+        for entry in WalkDir::new(local_path).follow_links(false) {
+            let entry = entry.map_err(|e| {
+                FolderSyncError::IoError(std::io::Error::other(format!(
+                    "Failed to scan local path {}: {}",
+                    local_path.display(), e
+                )))
+            })?;
             if !entry.file_type().is_file() { continue; }
             let full_path = entry.path();
             let relative_path = full_path
@@ -563,15 +632,19 @@ impl FolderSync {
 
             if ignore.is_ignored(&relative_path) { continue; }
 
-            if let Ok(metadata) = entry.metadata() {
-                let modified = metadata.modified().ok()
-                    .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs()).unwrap_or(0);
-                let hash = Self::hash_local_file(full_path).ok();
-                files.insert(relative_path, LocalFileInfo {
-                    path: full_path.to_path_buf(), size: metadata.len(), modified, hash,
-                });
-            }
+            let metadata = entry.metadata().map_err(|e| {
+                FolderSyncError::IoError(std::io::Error::other(format!(
+                    "Failed to read metadata for {}: {}",
+                    full_path.display(), e
+                )))
+            })?;
+            let modified = metadata.modified().ok()
+                .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs()).unwrap_or(0);
+            let hash = Self::hash_local_file(full_path).ok();
+            files.insert(relative_path, LocalFileInfo {
+                path: full_path.to_path_buf(), size: metadata.len(), modified, hash,
+            });
         }
         Ok(files)
     }
@@ -580,7 +653,9 @@ impl FolderSync {
         let mut files = HashMap::new();
         let safe_path = adb::sanitize_device_path(remote_path)
             .map_err(|e| FolderSyncError::InvalidPath(e.to_string()))?;
-        let cmd = format!("find '{}' -type f -printf '%p\\t%s\\t%T@\\n' 2>/dev/null", safe_path);
+        // Merge stderr into stdout: a permission error or missing directory
+        // must fail the scan instead of silently producing a partial snapshot.
+        let cmd = format!("find '{}' -type f -printf '%p\\t%s\\t%T@\\n' 2>&1", safe_path);
         let output = adb::shell(serial, &cmd).map_err(|e| FolderSyncError::AdbError(e.to_string()))?;
 
         let base = if remote_path.ends_with('/') { remote_path.to_string() } else { format!("{}/", remote_path) };
@@ -588,17 +663,29 @@ impl FolderSync {
         for line in output.lines() {
             if line.trim().is_empty() { continue; }
             let parts: Vec<&str> = line.split('\t').collect();
-            if parts.len() < 3 { continue; }
+            if parts.len() != 3 {
+                return Err(FolderSyncError::AdbError(format!(
+                    "Malformed remote scan row (expected 3 tab-separated fields): {:?}", line
+                )));
+            }
 
             let full = parts[0];
-            let size = parts[1].parse::<u64>().unwrap_or(0);
-            let modified = parts[2].parse::<f64>().unwrap_or(0.0) as u64;
+            let size = parts[1].parse::<u64>().map_err(|_| {
+                FolderSyncError::AdbError(format!("Invalid remote file size in row: {:?}", line))
+            })?;
+            let modified = parts[2].parse::<f64>().map_err(|_| {
+                FolderSyncError::AdbError(format!("Invalid remote mtime in row: {:?}", line))
+            })? as u64;
 
             let relative = if let Some(stripped) = full.strip_prefix(base.as_str()) {
                 stripped.to_string()
             } else if let Some(stripped) = full.strip_prefix(remote_path) {
                 stripped.trim_start_matches('/').to_string()
-            } else { continue; };
+            } else {
+                return Err(FolderSyncError::AdbError(format!(
+                    "Remote file is outside sync root: {:?}", full
+                )));
+            };
 
             if relative.is_empty() || ignore.is_ignored(&relative) { continue; }
 
@@ -626,6 +713,50 @@ impl FolderSync {
         let sub = if let Some(p) = relative.parent() { version_dir.join(p) } else { version_dir };
         std::fs::create_dir_all(&sub)?;
         std::fs::copy(local_path, sub.join(version_name))?;
+        Ok(())
+    }
+
+    /// Preserve a remote file before deleting it, using the same version
+    /// directory layout as local versioning. The delete is skipped if the
+    /// backup cannot be completed.
+    fn version_remote_file(serial: &str, remote_path: &str, pair_root: &Path, relative: &str) -> Result<()> {
+        let version_dir = pair_root.join(VERSIONS_DIR);
+        let rel_path = Path::new(relative);
+        let ts = chrono::Utc::now().format("%Y%m%d_%H%M%S");
+        let stem = rel_path.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
+        let ext = rel_path.extension().and_then(|s| s.to_str());
+        let ext_suffix = ext.map(|e| format!(".{}", e)).unwrap_or_default();
+        let version_name = format!("{}~{}{}", stem, ts, ext_suffix);
+        let sub = match rel_path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => version_dir.join(p),
+            _ => version_dir,
+        };
+        std::fs::create_dir_all(&sub)?;
+        let backup_path = sub.join(version_name);
+        adb::pull(serial, remote_path, backup_path.to_string_lossy().as_ref())
+            .map_err(|e| FolderSyncError::AdbError(format!(
+                "failed to preserve remote file {} before deletion: {}", remote_path, e
+            )))?;
+        Ok(())
+    }
+
+    /// Refuse destructive snapshots that would remove a large fraction of the
+    /// indexed tree. This catches empty/partial scans caused by provider or
+    /// filesystem failures before they can delete user data.
+    fn validate_deletion_snapshot(index_len: usize, changes: &[ChangeItem]) -> Result<()> {
+        let deletions = changes.iter().filter(|c| {
+            matches!(c.action, ChangeAction::DeleteLocal | ChangeAction::DeleteRemote)
+        }).count();
+        if deletions == 0 || index_len == 0 {
+            return Ok(());
+        }
+        let max_allowed = (index_len / 4).max(5);
+        if deletions > max_allowed {
+            return Err(FolderSyncError::IncompleteSnapshot(format!(
+                "refusing to delete {}/{} indexed files from a possibly incomplete scan; run compare-only and retry",
+                deletions, index_len
+            )));
+        }
         Ok(())
     }
 
@@ -775,14 +906,18 @@ impl FolderSync {
             }
             ConflictPolicy::LocalWins => Ok(Some(ChangeAction::PushModified)),
             ConflictPolicy::RemoteWins => {
-                if let Some(local) = &change.local_path { let _ = Self::version_local_file(local, local_root); }
+                if let Some(local) = &change.local_path {
+                    Self::version_local_file(local, local_root)?;
+                }
                 Ok(Some(ChangeAction::PullModified))
             }
             ConflictPolicy::NewestWins => {
                 if change.local_modified >= change.remote_modified {
                     Ok(Some(ChangeAction::PushModified))
                 } else {
-                    if let Some(local) = &change.local_path { let _ = Self::version_local_file(local, local_root); }
+                    if let Some(local) = &change.local_path {
+                        Self::version_local_file(local, local_root)?;
+                    }
                     Ok(Some(ChangeAction::PullModified))
                 }
             }
@@ -791,9 +926,16 @@ impl FolderSync {
 
     /// Perform full synchronization of a folder pair
     pub fn sync_pair(&self, serial: &str, pair_id: &str) -> Result<SyncResult> {
+        let _guard = {
+            let mut active = self.active_syncs.lock();
+            if !active.insert(pair_id.to_string()) {
+                return Err(FolderSyncError::AlreadyRunning(pair_id.to_string()));
+            }
+            ActiveSyncGuard { active: self.active_syncs.clone(), pair_id: pair_id.to_string() }
+        };
+
         let start = Instant::now();
         info!("Starting folder sync for pair: {}", pair_id);
-        self.emit_event(FolderSyncEvent::Started { pair_id: pair_id.to_string() });
 
         let pairs = self.db.get_folder_sync_pairs(Some(serial))
             .map_err(|e| FolderSyncError::DatabaseError(e.to_string()))?;
@@ -807,8 +949,26 @@ impl FolderSync {
         let local_path = Path::new(&pair.local_path);
         let remote_path = &pair.remote_path;
 
-        std::fs::create_dir_all(local_path)?;
-        let _ = adb::create_dir(serial, remote_path);
+        // Never create a missing sync root: a typo, unmounted volume, or missing
+        // remote directory must not turn into a mass-delete operation.
+        if !local_path.is_dir() {
+            return Err(FolderSyncError::InvalidPath(format!(
+                "Local sync root does not exist or is not a directory: {}", pair.local_path
+            )));
+        }
+        let safe_remote = adb::sanitize_device_path(remote_path)
+            .map_err(|e| FolderSyncError::InvalidPath(e.to_string()))?;
+        let remote_check = adb::shell(
+            serial,
+            &format!("[ -d '{}' ] && echo yes || echo no", safe_remote),
+        ).map_err(|e| FolderSyncError::AdbError(e.to_string()))?;
+        if remote_check.trim() != "yes" {
+            return Err(FolderSyncError::InvalidPath(format!(
+                "Remote sync root does not exist or is not a directory: {}", pair.remote_path
+            )));
+        }
+
+        self.emit_event(FolderSyncEvent::Started { pair_id: pair_id.to_string() });
 
         let ignore = IgnorePatterns::load_from_file(local_path);
         let local_files = Self::scan_local_directory(local_path, &ignore)?;
@@ -821,6 +981,7 @@ impl FolderSync {
             .map(|e| (e.relative_path.clone(), e)).collect();
 
         let changes = Self::detect_changes(&local_files, &remote_files, &index, &pair.direction, remote_path, local_path);
+        Self::validate_deletion_snapshot(index.len(), &changes)?;
         let total = changes.len() as u64;
         let mut result = SyncResult::default();
 
@@ -855,7 +1016,9 @@ impl FolderSync {
                             Ok(_) => {
                                 result.pushed += 1;
                                 result.bytes_pushed += change.local_size;
-                                self.update_index_entry(&pair, &change.relative_path, local, Some(remote), serial)?;
+                                if let Err(e) = self.update_index_entry(&pair, &change.relative_path, local, Some(remote), serial) {
+                                    result.errors.push(format!("Index: {} - {}", change.relative_path, e));
+                                }
                             }
                             Err(e) => result.errors.push(format!("Push: {} - {}", change.relative_path, e)),
                         }
@@ -864,14 +1027,19 @@ impl FolderSync {
                 ChangeAction::PullNew | ChangeAction::PullModified => {
                     if let (Some(local), Some(remote)) = (&change.local_path, &change.remote_path) {
                         if change.action == ChangeAction::PullModified && local.exists() {
-                            let _ = Self::version_local_file(local, local_path);
+                            if let Err(e) = Self::version_local_file(local, local_path) {
+                                result.errors.push(format!("Pull backup: {} - {}", change.relative_path, e));
+                                continue;
+                            }
                         }
                         if let Some(p) = local.parent() { let _ = std::fs::create_dir_all(p); }
                         match self.verified_pull(serial, remote, local.to_str().unwrap_or(""), pair_id, &change.relative_path, change.remote_size) {
                             Ok(_) => {
                                 result.pulled += 1;
                                 result.bytes_pulled += change.remote_size;
-                                self.update_index_entry(&pair, &change.relative_path, local, Some(remote), serial)?;
+                                if let Err(e) = self.update_index_entry(&pair, &change.relative_path, local, Some(remote), serial) {
+                                    result.errors.push(format!("Index: {} - {}", change.relative_path, e));
+                                }
                             }
                             Err(e) => result.errors.push(format!("Pull: {} - {}", change.relative_path, e)),
                         }
@@ -879,24 +1047,48 @@ impl FolderSync {
                 }
                 ChangeAction::DeleteLocal => {
                     if let Some(local) = &change.local_path {
-                        let _ = Self::version_local_file(local, local_path);
+                        if let Err(e) = Self::version_local_file(local, local_path) {
+                            result.errors.push(format!("DelLocal backup: {} - {}", change.relative_path, e));
+                            continue;
+                        }
                         match std::fs::remove_file(local) {
-                            Ok(_) => { result.deleted_local += 1; self.remove_index_entry(pair_id, &change.relative_path)?; }
+                            Ok(_) => {
+                                result.deleted_local += 1;
+                                if let Err(e) = self.remove_index_entry(pair_id, &change.relative_path) {
+                                    result.errors.push(format!("Index: {} - {}", change.relative_path, e));
+                                }
+                            }
                             Err(e) => result.errors.push(format!("DelLocal: {} - {}", change.relative_path, e)),
                         }
                     }
                 }
                 ChangeAction::DeleteRemote => {
                     if let Some(remote) = &change.remote_path {
+                        if let Err(e) = Self::version_remote_file(serial, remote, local_path, &change.relative_path) {
+                            result.errors.push(format!("DelRemote backup: {} - {}", change.relative_path, e));
+                            continue;
+                        }
                         match adb::delete_path(serial, remote) {
-                            Ok(_) => { result.deleted_remote += 1; self.remove_index_entry(pair_id, &change.relative_path)?; }
+                            Ok(_) => {
+                                result.deleted_remote += 1;
+                                if let Err(e) = self.remove_index_entry(pair_id, &change.relative_path) {
+                                    result.errors.push(format!("Index: {} - {}", change.relative_path, e));
+                                }
+                            }
                             Err(e) => result.errors.push(format!("DelRemote: {} - {}", change.relative_path, e)),
                         }
                     }
                 }
                 ChangeAction::Conflict => {
                     result.conflicts += 1;
-                    match Self::resolve_conflict(serial, &change, &conflict_policy, local_path)? {
+                    let resolved = match Self::resolve_conflict(serial, &change, &conflict_policy, local_path) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            result.errors.push(format!("Conflict: {} - {}", change.relative_path, e));
+                            continue;
+                        }
+                    };
+                    match resolved {
                         Some(ChangeAction::PushModified) => {
                             if let (Some(local), Some(remote)) = (&change.local_path, &change.remote_path) {
                                 if let Some(p) = PathBuf::from(remote).parent() {
@@ -904,7 +1096,9 @@ impl FolderSync {
                                 }
                                 match self.verified_push(serial, local.to_str().unwrap_or(""), remote, pair_id, &change.relative_path, change.local_size) {
                                     Ok(_) => { result.pushed += 1; result.bytes_pushed += change.local_size;
-                                        self.update_index_entry(&pair, &change.relative_path, local, Some(remote), serial)?; }
+                                        if let Err(e) = self.update_index_entry(&pair, &change.relative_path, local, Some(remote), serial) {
+                                            result.errors.push(format!("Index: {} - {}", change.relative_path, e));
+                                        } }
                                     Err(e) => result.errors.push(format!("ConflictPush: {} - {}", change.relative_path, e)),
                                 }
                             }
@@ -914,7 +1108,9 @@ impl FolderSync {
                                 if let Some(p) = local.parent() { let _ = std::fs::create_dir_all(p); }
                                 match self.verified_pull(serial, remote, local.to_str().unwrap_or(""), pair_id, &change.relative_path, change.remote_size) {
                                     Ok(_) => { result.pulled += 1; result.bytes_pulled += change.remote_size;
-                                        self.update_index_entry(&pair, &change.relative_path, local, Some(remote), serial)?; }
+                                        if let Err(e) = self.update_index_entry(&pair, &change.relative_path, local, Some(remote), serial) {
+                                            result.errors.push(format!("Index: {} - {}", change.relative_path, e));
+                                        } }
                                     Err(e) => result.errors.push(format!("ConflictPull: {} - {}", change.relative_path, e)),
                                 }
                             }
@@ -935,11 +1131,17 @@ impl FolderSync {
         info!("Sync done [{}]: push={}, pull={}, conflicts={}, speed={:.1}MB/s, {}ms",
             pair_id, result.pushed, result.pulled, result.conflicts, result.speed_mbps, result.duration_ms);
 
-        self.emit_event(FolderSyncEvent::Completed { pair_id: pair_id.to_string(), result: result.clone() });
-        if !result.errors.is_empty() {
-            return Err(FolderSyncError::PartialFailure(result.errors.join("; ")));
+        if result.errors.is_empty() {
+            self.emit_event(FolderSyncEvent::Completed { pair_id: pair_id.to_string(), result: result.clone() });
+            Ok(result)
+        } else {
+            let message = result.errors.join("; ");
+            self.emit_event(FolderSyncEvent::Error {
+                pair_id: pair_id.to_string(),
+                message: message.clone(),
+            });
+            Err(FolderSyncError::PartialFailure(message))
         }
-        Ok(result)
     }
 
     /// 仅对比两端差异，不执行实际同步
@@ -954,8 +1156,8 @@ impl FolderSync {
         let remote_path = &pair.remote_path;
         let serial = &pair.device_serial;
 
-        if !local_path.exists() {
-            return Err(FolderSyncError::InvalidPath(format!("Local path not found: {}", pair.local_path)));
+        if !local_path.is_dir() {
+            return Err(FolderSyncError::InvalidPath(format!("Local path not found or not a directory: {}", pair.local_path)));
         }
 
         let ignore = IgnorePatterns::load_from_file(local_path);
@@ -1006,7 +1208,9 @@ impl FolderSync {
             let cmd = format!("stat -c '%s %Y' '{}' 2>/dev/null", safe_rp);
             if let Ok(output) = adb::shell(serial, &cmd) {
                 let parts: Vec<&str> = output.trim().split(' ').collect();
-                (local_hash.clone(), parts.first().and_then(|s| s.parse().ok()), parts.get(1).map(|s| s.to_string()))
+                // remote_hash is always unknown: ADB does not expose a cheap,
+                // trustworthy remote content hash here.
+                (None, parts.first().and_then(|s| s.parse().ok()), parts.get(1).map(|s| s.to_string()))
             } else { (None, None, None) }
         } else { (None, None, None) };
 
@@ -1105,6 +1309,7 @@ impl FolderSync {
         let serial_for_insert = serial_owned.clone();
         let db = self.db.clone();
         let event_tx = self.event_tx.clone();
+        let active_syncs = self.active_syncs.clone();
 
         std::thread::spawn(move || {
             info!("Starting folder auto-sync for device: {}", serial_owned);
@@ -1182,6 +1387,7 @@ impl FolderSync {
                         db: db.clone(),
                         active_watches: Arc::new(Mutex::new(HashMap::new())),
                         active_auto_syncs: Arc::new(Mutex::new(HashMap::new())),
+                        active_syncs: active_syncs.clone(),
                         event_tx: event_tx.clone(),
                     };
 

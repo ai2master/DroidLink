@@ -79,6 +79,7 @@ class ContactProvider(private val context: Context) {
                 ContactsContract.Contacts.DISPLAY_NAME_PRIMARY + " ASC"
             )
 
+            if (cursor == null) throw IllegalStateException("Contact cursor is null")
             cursor?.use {
                 val idIndex = it.getColumnIndex(ContactsContract.Contacts._ID)
                 val nameIndex = it.getColumnIndex(ContactsContract.Contacts.DISPLAY_NAME_PRIMARY)
@@ -94,6 +95,7 @@ class ContactProvider(private val context: Context) {
             }
         } catch (e: Exception) {
             Log.e("ContactProvider", "Error querying contacts", e)
+            throw IllegalStateException("Contact query failed", e)
         } finally {
             cursor?.close()
         }
@@ -119,6 +121,7 @@ class ContactProvider(private val context: Context) {
                 null
             )
 
+            if (cursor == null) throw IllegalStateException("Contact cursor is null")
             cursor?.use {
                 val idIndex = it.getColumnIndex(ContactsContract.Contacts._ID)
                 val nameIndex = it.getColumnIndex(ContactsContract.Contacts.DISPLAY_NAME_PRIMARY)
@@ -134,6 +137,7 @@ class ContactProvider(private val context: Context) {
             }
         } catch (e: Exception) {
             Log.e("ContactProvider", "Error querying modified contacts", e)
+            throw IllegalStateException("Modified contact query failed", e)
         } finally {
             cursor?.close()
         }
@@ -155,6 +159,7 @@ class ContactProvider(private val context: Context) {
                 null
             )
 
+            if (cursor == null) throw IllegalStateException("Contact cursor is null")
             cursor?.use {
                 val contactIdIndex = it.getColumnIndex(ContactsContract.CommonDataKinds.Phone.CONTACT_ID)
                 val numberIndex = it.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
@@ -168,6 +173,7 @@ class ContactProvider(private val context: Context) {
             }
         } catch (e: Exception) {
             Log.e("ContactProvider", "Error querying phone numbers", e)
+            throw IllegalStateException("Phone number query failed", e)
         } finally {
             cursor?.close()
         }
@@ -189,6 +195,7 @@ class ContactProvider(private val context: Context) {
                 null
             )
 
+            if (cursor == null) throw IllegalStateException("Contact cursor is null")
             cursor?.use {
                 val contactIdIndex = it.getColumnIndex(ContactsContract.CommonDataKinds.Email.CONTACT_ID)
                 val emailIndex = it.getColumnIndex(ContactsContract.CommonDataKinds.Email.ADDRESS)
@@ -202,6 +209,7 @@ class ContactProvider(private val context: Context) {
             }
         } catch (e: Exception) {
             Log.e("ContactProvider", "Error querying emails", e)
+            throw IllegalStateException("Email query failed", e)
         } finally {
             cursor?.close()
         }
@@ -226,6 +234,7 @@ class ContactProvider(private val context: Context) {
                 null
             )
 
+            if (cursor == null) throw IllegalStateException("Contact cursor is null")
             cursor?.use {
                 val contactIdIndex = it.getColumnIndex(ContactsContract.Data.CONTACT_ID)
                 val companyIndex = it.getColumnIndex(ContactsContract.CommonDataKinds.Organization.COMPANY)
@@ -239,6 +248,7 @@ class ContactProvider(private val context: Context) {
             }
         } catch (e: Exception) {
             Log.e("ContactProvider", "Error querying organizations", e)
+            throw IllegalStateException("Organization query failed", e)
         } finally {
             cursor?.close()
         }

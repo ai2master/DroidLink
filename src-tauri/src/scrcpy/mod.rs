@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::process::{Child, Command};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -22,6 +22,14 @@ pub enum ScrcpyError {
 }
 
 pub type ScrcpyResult<T> = Result<T, ScrcpyError>;
+
+/// The IME that was active before DroidLink switched it, keyed by device
+/// serial. Restoring this value avoids guessing from the list of enabled IMEs.
+static ORIGINAL_IMES: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+
+fn original_imes() -> &'static Mutex<HashMap<String, String>> {
+    ORIGINAL_IMES.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 /// 输入模式 / Input mode
 /// - DroidLinkIME: 使用 DroidLink 输入法发送完整文本 (适合中日韩等 CJK 输入)
@@ -388,6 +396,21 @@ impl ScrcpyManager {
             }
         }
 
+        // Drain the child pipes for the lifetime of the process. If scrcpy
+        // writes enough logs to fill a pipe it would otherwise block forever.
+        if let Some(stdout) = child.stdout.take() {
+            std::thread::spawn(move || {
+                let mut reader = std::io::BufReader::new(stdout);
+                let _ = std::io::copy(&mut reader, &mut std::io::sink());
+            });
+        }
+        if let Some(stderr) = child.stderr.take() {
+            std::thread::spawn(move || {
+                let mut reader = std::io::BufReader::new(stderr);
+                let _ = std::io::copy(&mut reader, &mut std::io::sink());
+            });
+        }
+
         log::info!("scrcpy 已启动 / scrcpy started for device {} (PID: {})", serial, child.id());
 
         instances.insert(
@@ -456,7 +479,8 @@ impl ScrcpyManager {
     /// 通过 adb 截取设备屏幕
     /// Take a screenshot of device via adb
     pub fn take_screenshot(serial: &str, output_path: &str) -> ScrcpyResult<()> {
-        let status = Command::new("adb")
+        let status = Command::new(crate::adb::get_adb_path())
+            .env("ANDROID_ADB_SERVER_PORT", crate::adb::get_adb_port().to_string())
             .args(["-s", serial, "exec-out", "screencap", "-p"])
             .stdout(std::fs::File::create(output_path).map_err(ScrcpyError::ProcessError)?)
             .status()
@@ -534,10 +558,25 @@ impl ScrcpyManager {
     /// 启用 DroidLink 输入法
     /// Enable and switch to DroidLink IME
     pub fn setup_ime(serial: &str) -> ScrcpyResult<String> {
+        let ime_id = "com.droidlink.companion/.ime.DroidLinkIME";
+
+        // Remember the real current IME before switching, but never overwrite it
+        // with DroidLink's own IME on repeated setup calls.
+        if let Ok(current) = crate::adb::shell(serial, "settings get secure default_input_method") {
+            let current = current.trim().trim_matches('"');
+            if !current.is_empty()
+                && current != "null"
+                && current != ime_id
+                && !current.contains("com.droidlink")
+                && is_valid_ime_id(current)
+            {
+                original_imes().lock().insert(serial.to_string(), current.to_string());
+            }
+        }
+
         let output = crate::adb::shell(serial, "ime list -s 2>/dev/null")
             .map_err(|e| ScrcpyError::StartFailed(e.to_string()))?;
 
-        let ime_id = "com.droidlink.companion/.ime.DroidLinkIME";
         let is_enabled = output.contains(ime_id);
 
         if !is_enabled {
@@ -554,6 +593,21 @@ impl ScrcpyManager {
     /// 恢复默认输入法
     /// Restore the default IME
     pub fn restore_ime(serial: &str) -> ScrcpyResult<()> {
+        let saved = original_imes().lock().remove(serial);
+
+        if let Some(saved) = saved {
+            if is_valid_ime_id(&saved) && !saved.contains("com.droidlink") {
+                match crate::adb::shell(serial, &format!("ime set {}", saved)) {
+                    Ok(_) => return Ok(()),
+                    Err(e) => {
+                        log::warn!("Failed to restore saved IME {} on {}: {}", saved, serial, e);
+                    }
+                }
+            }
+        }
+
+        // Fall back to any non-DroidLink enabled IME when no saved value exists
+        // or restoring it failed (e.g. the IME was uninstalled).
         let output = crate::adb::shell(serial, "ime list -s 2>/dev/null")
             .map_err(|e| ScrcpyError::StartFailed(e.to_string()))?;
 

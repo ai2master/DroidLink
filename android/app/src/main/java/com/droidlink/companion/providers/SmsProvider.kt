@@ -60,6 +60,7 @@ class SmsProvider(private val context: Context) {
                 "date DESC"
             )
 
+            if (cursor == null) throw IllegalStateException("SMS cursor is null")
             cursor?.use {
                 val idIndex = it.getColumnIndex("_id")
                 val threadIdIndex = it.getColumnIndex("thread_id")
@@ -99,11 +100,13 @@ class SmsProvider(private val context: Context) {
                         )
                     } catch (e: Exception) {
                         Log.e("SmsProvider", "Error reading SMS row", e)
+                        throw IllegalStateException("SMS row read failed", e)
                     }
                 }
             }
         } catch (e: Exception) {
             Log.e("SmsProvider", "Error querying SMS", e)
+            throw IllegalStateException("SMS query failed", e)
         } finally {
             cursor?.close()
         }
@@ -138,6 +141,7 @@ class SmsProvider(private val context: Context) {
                 "date DESC"
             )
 
+            if (cursor == null) throw IllegalStateException("SMS cursor is null")
             cursor?.use {
                 val idIndex = it.getColumnIndex("_id")
                 val threadIdIndex = it.getColumnIndex("thread_id")
@@ -177,11 +181,13 @@ class SmsProvider(private val context: Context) {
                         )
                     } catch (e: Exception) {
                         Log.e("SmsProvider", "Error reading SMS row", e)
+                        throw IllegalStateException("SMS row read failed", e)
                     }
                 }
             }
         } catch (e: Exception) {
             Log.e("SmsProvider", "Error querying changed SMS", e)
+            throw IllegalStateException("Changed SMS query failed", e)
         } finally {
             cursor?.close()
         }

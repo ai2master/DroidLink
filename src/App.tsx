@@ -138,11 +138,25 @@ function App() {
     });
 
     const unlistenSyncStatus = tauriListen('sync-status', (status: any) => {
-      updateSyncStatus(status);
+      const type = status?.type;
+      updateSyncStatus({
+        ...status,
+        status: type === 'completed' ? 'success' : type,
+        lastSync: type === 'completed' ? new Date().toISOString() : status?.lastSync,
+      });
     });
 
     const unlistenSyncProgress = tauriListen('sync-progress', (progress: any) => {
-      updateSyncStatus({ type: 'progress', ...progress });
+      updateSyncStatus({ type: 'progress', status: 'syncing', ...progress });
+    });
+
+    const unlistenSyncError = tauriListen('sync-error', (error: any) => {
+      updateSyncStatus({
+        ...error,
+        type: 'error',
+        status: 'error',
+        lastSync: new Date().toISOString(),
+      });
     });
 
     const unlistenClipboard = tauriListen('clipboard-changed', (data: any) => {
@@ -155,6 +169,7 @@ function App() {
       unlistenCompanion.then((fn) => fn());
       unlistenSyncStatus.then((fn) => fn());
       unlistenSyncProgress.then((fn) => fn());
+      unlistenSyncError.then((fn) => fn());
       unlistenClipboard.then((fn) => fn());
     };
   }, []);
@@ -169,6 +184,28 @@ function App() {
       setShowCompanionPrompt(false);
     }
   }, [showCompanionPrompt]);
+
+  // Load persisted sync state so the dashboard shows recent sync history
+  // immediately, not only after a new event arrives.
+  useEffect(() => {
+    if (!connectedDevice) return;
+    const serial = connectedDevice.serial;
+    tauriInvoke<Record<string, any>>('get_sync_status', { serial })
+      .then((states) => {
+        for (const [dataType, state] of Object.entries(states || {})) {
+          updateSyncStatus({
+            type: state?.status || 'completed',
+            serial,
+            dataType,
+            status: state?.status === 'completed' ? 'success' : state?.status,
+            lastSync: state?.lastSyncTime || undefined,
+            itemsSynced: state?.itemsSynced,
+            message: state?.errorMessage || undefined,
+          });
+        }
+      })
+      .catch(console.error);
+  }, [connectedDevice?.serial, updateSyncStatus]);
 
   const renderPage = () => {
     switch (currentPage) {

@@ -13,6 +13,8 @@ import com.droidlink.companion.providers.ContactProvider
 import com.droidlink.companion.providers.SmsProvider
 import com.google.gson.GsonBuilder
 import java.io.File
+import java.io.FileOutputStream
+import java.util.concurrent.Executors
 
 /**
  * Handles data export requests from the desktop app via ADB broadcast commands.
@@ -36,6 +38,10 @@ class DataExportReceiver : BroadcastReceiver() {
         const val ACTION_EXPORT_MESSAGES = "com.droidlink.EXPORT_MESSAGES"
         const val ACTION_EXPORT_CALLLOGS = "com.droidlink.EXPORT_CALLLOGS"
         const val ACTION_EXPORT_CHANGES = "com.droidlink.EXPORT_CHANGES"
+
+        private val EXPORT_EXECUTOR = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "droidlink-export").apply { isDaemon = true }
+        }
     }
 
     private val gson = GsonBuilder()
@@ -48,15 +54,42 @@ class DataExportReceiver : BroadcastReceiver() {
             return
         }
 
+        // ContentProvider queries can take several seconds for large message or
+        // call-log stores. Keep the broadcast alive while doing the work off the
+        // main thread instead of risking the 10s broadcast timeout.
+        val pendingResult = goAsync()
         val outputPath = intent.getStringExtra("output_path")
         val since = intent.getLongExtra("since", 0L)
+        val action = intent.action
 
-        when (intent.action) {
-            ACTION_EXPORT_CONTACTS -> handleExportContacts(context, outputPath)
-            ACTION_EXPORT_MESSAGES -> handleExportMessages(context, outputPath)
-            ACTION_EXPORT_CALLLOGS -> handleExportCallLogs(context, outputPath)
-            ACTION_EXPORT_CHANGES -> handleExportChanges(context, outputPath, since)
-            else -> Log.w(TAG, "Unknown action: ${intent.action}")
+        EXPORT_EXECUTOR.execute {
+            try {
+                if (outputPath != null && !isAllowedPath(outputPath)) {
+                    Log.e(TAG, "Rejected output path: $outputPath")
+                    return@execute
+                }
+                when (action) {
+                    ACTION_EXPORT_CONTACTS -> handleExportContacts(context, outputPath)
+                    ACTION_EXPORT_MESSAGES -> handleExportMessages(context, outputPath)
+                    ACTION_EXPORT_CALLLOGS -> handleExportCallLogs(context, outputPath)
+                    ACTION_EXPORT_CHANGES -> handleExportChanges(context, outputPath, since)
+                    else -> Log.w(TAG, "Unknown action: $action")
+                }
+            } finally {
+                pendingResult.finish()
+            }
+        }
+    }
+
+    private fun isAllowedPath(path: String): Boolean {
+        return path.startsWith("/data/local/tmp/.droidlink_") && !path.contains("..")
+    }
+
+    private fun writeJson(path: String, json: String) {
+        FileOutputStream(File(path)).use { out ->
+            out.write(json.toByteArray(Charsets.UTF_8))
+            out.flush()
+            out.fd.sync()
         }
     }
 
@@ -71,7 +104,7 @@ class DataExportReceiver : BroadcastReceiver() {
             val provider = ContactProvider(context)
             val contacts = provider.getAllContacts()
             val json = gson.toJson(contacts)
-            File(path).writeText(json, Charsets.UTF_8)
+            writeJson(path, json)
             Log.i(TAG, "Exported ${contacts.size} contacts to $path")
         } catch (e: Exception) {
             Log.e(TAG, "Error exporting contacts", e)
@@ -90,7 +123,7 @@ class DataExportReceiver : BroadcastReceiver() {
             val provider = SmsProvider(context)
             val messages = provider.getAllMessages()
             val json = gson.toJson(messages)
-            File(path).writeText(json, Charsets.UTF_8)
+            writeJson(path, json)
             Log.i(TAG, "Exported ${messages.size} messages to $path")
         } catch (e: Exception) {
             Log.e(TAG, "Error exporting messages", e)
@@ -109,7 +142,7 @@ class DataExportReceiver : BroadcastReceiver() {
             val provider = CallLogProvider(context)
             val callLogs = provider.getAllCallLogs()
             val json = gson.toJson(callLogs)
-            File(path).writeText(json, Charsets.UTF_8)
+            writeJson(path, json)
             Log.i(TAG, "Exported ${callLogs.size} call logs to $path")
         } catch (e: Exception) {
             Log.e(TAG, "Error exporting call logs", e)
@@ -177,7 +210,7 @@ class DataExportReceiver : BroadcastReceiver() {
             )
 
             val json = gson.toJson(changeSummary)
-            File(path).writeText(json, Charsets.UTF_8)
+            writeJson(path, json)
             Log.i(TAG, "Exported change summary to $path (protocol v${CompanionVersion.PROTOCOL_VERSION})")
         } catch (e: Exception) {
             Log.e(TAG, "Error exporting changes", e)
@@ -196,7 +229,7 @@ class DataExportReceiver : BroadcastReceiver() {
                 "permission" to permissionName,
                 "message" to "Permission $permissionName not granted. Please grant it in the DroidLink Companion app."
             )
-            File(path).writeText(gson.toJson(error), Charsets.UTF_8)
+            writeJson(path, gson.toJson(error))
             Log.w(TAG, "Permission $permissionName not granted, wrote error to $path")
         } catch (writeError: Exception) {
             Log.e(TAG, "Failed to write permission error file", writeError)
@@ -206,7 +239,7 @@ class DataExportReceiver : BroadcastReceiver() {
     private fun writeError(path: String, e: Exception) {
         try {
             val error = mapOf("error" to (e.message ?: "Unknown error"))
-            File(path).writeText(gson.toJson(error), Charsets.UTF_8)
+            writeJson(path, gson.toJson(error))
         } catch (writeError: Exception) {
             Log.e(TAG, "Failed to write error file", writeError)
         }

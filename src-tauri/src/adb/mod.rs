@@ -100,8 +100,9 @@ pub fn shell_fast(serial: &str, command: &str) -> Result<String> {
         .ok_or_else(|| AdbError::CommandFailed("Shell not in pool".to_string()))?;
 
     // 发送命令 + 分隔符标记 / Send command + delimiter marker
-    // echo 分隔符到 stdout 来标记输出结束 / echo delimiter to stdout to mark end of output
-    let full_cmd = format!("{}\necho '{}'\n", command, SHELL_DELIMITER);
+    // Merge stderr and append the command exit status to the marker so the
+    // fast path can detect failures instead of treating them as empty output.
+    let full_cmd = format!("{{ {} ; }} 2>&1\necho '{}' $?\n", command, SHELL_DELIMITER);
     ps.stdin.write_all(full_cmd.as_bytes())
         .map_err(|e| AdbError::CommandFailed(format!("Write to shell failed: {}", e)))?;
     ps.stdin.flush()
@@ -111,26 +112,30 @@ pub fn shell_fast(serial: &str, command: &str) -> Result<String> {
     let mut output = String::new();
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
 
-    loop {
+    let status: Option<i32> = loop {
         if std::time::Instant::now() > deadline {
-            // 超时: 杀掉 shell, 回退到普通 shell()
-            // Timeout: kill shell, fallback to regular shell()
+            // Do not re-run a command after a timeout: it may be
+            // non-idempotent (rm/mv). Kill the shell and surface the error.
             let _ = ps.child.kill();
             pool.remove(serial);
-            return shell(serial, command);
+            return Err(AdbError::CommandFailed(format!(
+                "Shell command timed out after 30s: {}", command
+            )));
         }
 
         let mut line = String::new();
         match ps.reader.read_line(&mut line) {
             Ok(0) => {
-                // EOF: shell 进程退出 / EOF: shell process exited
+                // The command may already have run; never retry it blindly.
                 pool.remove(serial);
-                return shell(serial, command);
+                return Err(AdbError::CommandFailed(format!(
+                    "Persistent shell exited while running: {}", command
+                )));
             }
             Ok(_) => {
                 let trimmed = line.trim_end_matches('\n').trim_end_matches('\r');
-                if trimmed == SHELL_DELIMITER {
-                    break;
+                if let Some(rest) = trimmed.strip_prefix(SHELL_DELIMITER) {
+                    break rest.trim().parse::<i32>().ok();
                 }
                 output.push_str(&line);
             }
@@ -139,7 +144,7 @@ pub fn shell_fast(serial: &str, command: &str) -> Result<String> {
                 return Err(AdbError::CommandFailed(format!("Read from shell failed: {}", e)));
             }
         }
-    }
+    };
 
     // 去掉尾部换行 / Strip trailing newline
     if output.ends_with('\n') {
@@ -147,6 +152,15 @@ pub fn shell_fast(serial: &str, command: &str) -> Result<String> {
         if output.ends_with('\r') {
             output.pop();
         }
+    }
+
+    if status != Some(0) {
+        return Err(AdbError::CommandFailed(format!(
+            "Shell command exited with status {}: {} (output: {})",
+            status.map(|s| s.to_string()).unwrap_or_else(|| "unknown".to_string()),
+            command,
+            output.trim()
+        )));
     }
 
     Ok(output)
@@ -510,7 +524,7 @@ pub fn get_adb_path() -> String {
 
 /// 获取当前 ADB 端口
 /// Get current ADB port
-fn get_adb_port() -> u16 {
+pub(crate) fn get_adb_port() -> u16 {
     ADB_PORT.get().copied().unwrap_or(DEFAULT_ADB_PORT)
 }
 
@@ -539,35 +553,24 @@ pub fn get_adb_path_info() -> AdbPathInfo {
 
 /// 验证并转义设备上的文件路径，防止 shell 注入
 /// Validate and escape device file paths to prevent shell injection.
-/// Rejects paths containing shell metacharacters that could break out of single-quoted strings.
+/// Rejects `..` components and control characters; single quotes are escaped
+/// because callers wrap the result in single quotes.
 pub fn sanitize_device_path(path: &str) -> Result<String> {
     // 禁止空路径 / Reject empty path
     if path.is_empty() {
         return Err(AdbError::InvalidPath("Path is empty".to_string()));
     }
 
-    // 禁止路径穿越 / Reject path traversal
-    if path.contains("..") {
+    // Reject path traversal by component (allows names like "file..txt").
+    if path.split('/').any(|component| component == "..") {
         return Err(AdbError::InvalidPath("Path traversal (..) not allowed".to_string()));
     }
 
-    // 禁止 shell 危险字符 / Reject dangerous shell characters
-    // 允许常见文件名字符: 字母、数字、/、.、-、_、空格、中文等 Unicode
-    // Allow common filename chars: alphanumeric, /, ., -, _, space, CJK Unicode
-    for ch in path.chars() {
-        match ch {
-            // 允许 / Allow
-            'a'..='z' | 'A'..='Z' | '0'..='9' => {}
-            '/' | '.' | '-' | '_' | ' ' | '+' | ',' | '=' | '@' | '(' | ')' | '[' | ']' => {}
-            // 允许 Unicode (中日韩等) / Allow CJK and other Unicode
-            c if c as u32 > 127 => {}
-            // 禁止所有其他字符 / Reject all others (;|&$`'"!\{}#<>^~*?)
-            other => {
-                return Err(AdbError::InvalidPath(
-                    format!("Path contains forbidden character: {:?}", other)
-                ));
-            }
-        }
+    // Reject control characters that cannot be safely embedded in a shell
+    // command or device path. Callers wrap the returned value in single
+    // quotes, so other shell metacharacters are harmless.
+    if path.chars().any(|c| c.is_control()) {
+        return Err(AdbError::InvalidPath("Path contains control characters".to_string()));
     }
 
     // 单引号转义 (用于 shell 命令) / Escape single quotes for shell commands
@@ -657,12 +660,7 @@ pub fn push(serial: &str, local: &str, remote: &str) -> Result<()> {
     // 验证远程路径安全 / Validate remote path is safe
     let _ = sanitize_device_path(remote)?;
 
-    let output = run_adb_command(&["-s", serial, "push", local, remote])?;
-
-    if output.contains("error") || output.contains("failed") {
-        return Err(AdbError::FileOperationFailed(output));
-    }
-
+    let _ = run_adb_command(&["-s", serial, "push", local, remote])?;
     Ok(())
 }
 
@@ -675,10 +673,7 @@ pub fn pull_directory(serial: &str, remote: &str, local: &str) -> Result<()> {
         return Err(AdbError::InvalidPath("Local path traversal not allowed".to_string()));
     }
     // adb pull supports recursive directory pull natively
-    let output = run_adb_command(&["-s", serial, "pull", remote, local])?;
-    if output.contains("error") && !output.contains("pulled") {
-        return Err(AdbError::FileOperationFailed(output));
-    }
+    let _ = run_adb_command(&["-s", serial, "pull", remote, local])?;
     Ok(())
 }
 
@@ -693,12 +688,7 @@ pub fn pull(serial: &str, remote: &str, local: &str) -> Result<()> {
         return Err(AdbError::InvalidPath("Local path traversal not allowed".to_string()));
     }
 
-    let output = run_adb_command(&["-s", serial, "pull", remote, local])?;
-
-    if output.contains("error") || output.contains("failed") {
-        return Err(AdbError::FileOperationFailed(output));
-    }
-
+    let _ = run_adb_command(&["-s", serial, "pull", remote, local])?;
     Ok(())
 }
 
@@ -717,12 +707,15 @@ pub fn list_files(serial: &str, path: &str) -> Result<Vec<FileEntry>> {
 /// Delete a file or directory on the device (path sanitized)
 pub fn delete_path(serial: &str, path: &str) -> Result<()> {
     let safe_path = sanitize_device_path(path)?;
-    let output = shell_fast(serial, &format!("rm -rf '{}'", safe_path))?;
-
-    if output.contains("error") || output.contains("failed") || output.contains("No such file") {
-        return Err(AdbError::FileOperationFailed(format!("Failed to delete: {}", path)));
+    let output = shell(serial, &format!(
+        "rm -rf '{}' && if [ ! -e '{}' ]; then echo __DROIDLINK_DELETED__; fi",
+        safe_path, safe_path
+    ))?;
+    if !output.contains("__DROIDLINK_DELETED__") {
+        return Err(AdbError::FileOperationFailed(format!(
+            "Failed to delete (path still exists): {}", path
+        )));
     }
-
     Ok(())
 }
 
@@ -730,12 +723,15 @@ pub fn delete_path(serial: &str, path: &str) -> Result<()> {
 /// Create a directory on the device (path sanitized)
 pub fn create_dir(serial: &str, path: &str) -> Result<()> {
     let safe_path = sanitize_device_path(path)?;
-    let output = shell_fast(serial, &format!("mkdir -p '{}'", safe_path))?;
-
-    if output.contains("error") || output.contains("failed") {
-        return Err(AdbError::FileOperationFailed(format!("Failed to create directory: {}", path)));
+    let output = shell(serial, &format!(
+        "mkdir -p '{}' && if [ -d '{}' ]; then echo __DROIDLINK_MKDIR__; fi",
+        safe_path, safe_path
+    ))?;
+    if !output.contains("__DROIDLINK_MKDIR__") {
+        return Err(AdbError::FileOperationFailed(format!(
+            "Failed to create directory: {}", path
+        )));
     }
-
     Ok(())
 }
 
@@ -758,7 +754,7 @@ pub fn file_exists(serial: &str, path: &str) -> Result<bool> {
 /// Get MD5 hash of a file on the device (path sanitized)
 pub fn get_file_hash(serial: &str, path: &str) -> Result<String> {
     let safe_path = sanitize_device_path(path)?;
-    let output = shell_fast(serial, &format!("md5sum '{}'", safe_path))?;
+    let output = shell(serial, &format!("md5sum '{}'", safe_path))?;
 
     if output.contains("No such file") || output.contains("not found") {
         return Err(AdbError::FileOperationFailed(format!("File not found: {}", path)));
@@ -816,11 +812,11 @@ pub fn push_folder(serial: &str, local: &str, remote: &str) -> Result<()> {
 
     create_dir(serial, remote)?;
 
-    let output = run_adb_command(&["-s", serial, "push", local, remote])?;
-
-    if output.contains("error") || output.contains("failed") {
-        return Err(AdbError::FileOperationFailed(output));
-    }
+    // Push the directory *contents* into remote instead of nesting the
+    // source directory one level deeper.
+    let local_contents = local_path.join(".");
+    let local_contents = local_contents.to_string_lossy();
+    let _ = run_adb_command(&["-s", serial, "push", local_contents.as_ref(), remote])?;
 
     Ok(())
 }
