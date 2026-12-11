@@ -358,6 +358,14 @@ impl Database {
                 return Err(e.into());
             }
         }
+
+        // Older rows used SQLite's timezone-less UTC format. Mark them as UTC
+        // so the frontend does not interpret them as local wall-clock time.
+        conn.execute(
+            "UPDATE versions SET created_at = replace(created_at, ' ', 'T') || 'Z' \
+             WHERE created_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] [0-9][0-9]:[0-9][0-9]:[0-9][0-9]'",
+            [],
+        )?;
         Ok(())
     }
 
@@ -575,23 +583,37 @@ impl Database {
     pub fn insert_version(&self, v: &VersionRecord) -> DbResult<()> {
         let conn = self.conn.lock();
         conn.execute(
-            "INSERT INTO versions (id, device_serial, data_type, item_id, action, snapshot_path, data_before, data_after, source, description)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-            params![v.id, v.device_serial, v.data_type, v.item_id, v.action, v.snapshot_path, v.data_before, v.data_after, v.source, v.description],
+            "INSERT INTO versions (id, device_serial, data_type, item_id, action, snapshot_path, data_before, data_after, source, description, created_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,COALESCE(NULLIF(?11, ''), strftime('%Y-%m-%dT%H:%M:%SZ','now')))",
+            params![v.id, v.device_serial, v.data_type, v.item_id, v.action, v.snapshot_path, v.data_before, v.data_after, v.source, v.description, v.created_at],
         )?;
         Ok(())
     }
 
-    pub fn get_version_history(&self, data_type: &str, item_id: Option<&str>, limit: i64) -> DbResult<Vec<VersionRecord>> {
+    pub fn get_version_history(
+        &self,
+        data_type: &str,
+        item_id: Option<&str>,
+        device_serial: Option<&str>,
+        limit: i64,
+    ) -> DbResult<Vec<VersionRecord>> {
         let conn = self.conn.lock();
-        let (sql, p): (&str, Vec<Box<dyn rusqlite::types::ToSql>>) = if let Some(iid) = item_id {
-            ("SELECT id, device_serial, data_type, item_id, action, snapshot_path, data_before, data_after, source, description, created_at FROM versions WHERE data_type = ?1 AND item_id = ?2 ORDER BY created_at DESC LIMIT ?3",
-             vec![Box::new(data_type.to_string()), Box::new(iid.to_string()), Box::new(limit)])
-        } else {
-            ("SELECT id, device_serial, data_type, item_id, action, snapshot_path, data_before, data_after, source, description, created_at FROM versions WHERE data_type = ?1 ORDER BY created_at DESC LIMIT ?2",
-             vec![Box::new(data_type.to_string()), Box::new(limit)])
-        };
-        let mut stmt = conn.prepare(sql)?;
+        let mut sql = String::from(
+            "SELECT id, device_serial, data_type, item_id, action, snapshot_path, data_before, data_after, source, description, created_at FROM versions WHERE data_type = ?1",
+        );
+        let mut p: Vec<Box<dyn rusqlite::types::ToSql>> = vec![Box::new(data_type.to_string())];
+        if let Some(iid) = item_id {
+            p.push(Box::new(iid.to_string()));
+            sql.push_str(&format!(" AND item_id = ?{}", p.len()));
+        }
+        if let Some(serial) = device_serial {
+            p.push(Box::new(serial.to_string()));
+            sql.push_str(&format!(" AND device_serial = ?{}", p.len()));
+        }
+        p.push(Box::new(limit));
+        sql.push_str(&format!(" ORDER BY datetime(created_at) DESC LIMIT ?{}", p.len()));
+
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(p.iter()), |row| {
             Ok(VersionRecord {
                 id: row.get(0)?, device_serial: row.get(1)?, data_type: row.get(2)?,
@@ -622,7 +644,7 @@ impl Database {
     pub fn get_versions_before(&self, date: &str) -> DbResult<Vec<VersionRecord>> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
-            "SELECT id, device_serial, data_type, item_id, action, snapshot_path, data_before, data_after, source, description, created_at FROM versions WHERE created_at < ?1"
+            "SELECT id, device_serial, data_type, item_id, action, snapshot_path, data_before, data_after, source, description, created_at FROM versions WHERE datetime(created_at) < datetime(?1)"
         )?;
         let rows = stmt.query_map(params![date], |row| {
             Ok(VersionRecord {
@@ -637,7 +659,7 @@ impl Database {
 
     pub fn delete_versions_before(&self, date: &str) -> DbResult<usize> {
         let conn = self.conn.lock();
-        let count = conn.execute("DELETE FROM versions WHERE created_at < ?1", params![date])?;
+        let count = conn.execute("DELETE FROM versions WHERE datetime(created_at) < datetime(?1)", params![date])?;
         Ok(count)
     }
 
@@ -1033,9 +1055,22 @@ mod tests {
             created_at: String::new(),
         };
         db.insert_version(&v).unwrap();
-        let versions = db.get_version_history("contacts", None, 10).unwrap();
-        assert_eq!(versions.len(), 1);
-        assert_eq!(versions[0].id, "v1");
+        let mut other = v.clone();
+        other.id = "v2".to_string();
+        other.device_serial = "DEV2".to_string();
+        other.created_at = "2026-01-01T00:00:00+00:00".to_string();
+        db.insert_version(&other).unwrap();
+
+        let versions = db.get_version_history("contacts", None, None, 10).unwrap();
+        assert_eq!(versions.len(), 2);
+        assert_eq!(
+            db.get_version_history("contacts", None, Some("DEV2"), 10).unwrap().len(),
+            1
+        );
+        assert_eq!(
+            db.get_version_history("contacts", None, Some("DEV1"), 10).unwrap()[0].id,
+            "v1"
+        );
     }
 
     #[test]

@@ -361,7 +361,7 @@ pub fn run() {
                                             } else {
                                                 match device_protocol {
                                                     Some(dev_proto) => dev_proto < crate::commands::PROTOCOL_VERSION,
-                                                    None => !device_version.is_empty() && !bundled_version.is_empty() && device_version != bundled_version,
+                                                    None => crate::commands::companion_needs_update(&device_version, &bundled_version),
                                                 }
                                             };
 

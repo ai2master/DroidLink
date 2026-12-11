@@ -16,6 +16,8 @@ pub enum ClipboardError {
     TooLarge(usize, usize),
     #[error("Failed to read clipboard from device")]
     ReadFailed,
+    #[error("Clipboard operation timed out: {0}")]
+    Timeout(String),
 }
 
 pub type ClipResult<T> = Result<T, ClipboardError>;
@@ -34,6 +36,12 @@ pub type ClipResult<T> = Result<T, ClipboardError>;
 /// All communication is pure ADB over USB. No TCP, no HTTP, no adb forward.
 const DEFAULT_MAX_CLIPBOARD_SIZE: usize = 10 * 1024 * 1024; // 10 MB
 const BROADCAST_MAX_SIZE: usize = 100 * 1024; // 100 KB - safe limit for intent extras
+
+/// Prefix for the acknowledgement written by ClipboardActivity into the input
+/// file after the clipboard has been set. The app UID cannot delete
+/// shell-owned files in /data/local/tmp, so file disappearance is not a usable
+/// completion signal. A random suffix avoids colliding with clipboard text.
+const CLIPBOARD_SET_OK_PREFIX: &str = "DROIDLINK_CLIPBOARD_SET_OK_";
 
 /// Unique device-side temp path under /data/local/tmp. The Android receiver
 /// only accepts paths with this `.droidlink_` prefix.
@@ -536,15 +544,23 @@ fn receive_via_activity(serial: &str) -> ClipResult<String> {
     let poll_interval = std::time::Duration::from_millis(200);
     let mut content_ready = false;
     let mut final_content = String::new();
+    let mut previous_content: Option<String> = None;
     for _ in 0..max_polls {
         std::thread::sleep(poll_interval);
         let check = adb::shell(serial, &format!("cat '{}'", output_path))
             .unwrap_or_default();
         let content = strip_line_endings(&check);
         if content != sentinel {
-            content_ready = true;
-            final_content = content.to_string();
-            break;
+            // Require the same complete content on two consecutive polls so a
+            // partially written file is not returned as the clipboard value.
+            if previous_content.as_deref() == Some(content) {
+                content_ready = true;
+                final_content = content.to_string();
+                break;
+            }
+            previous_content = Some(content.to_string());
+        } else {
+            previous_content = None;
         }
     }
 
@@ -669,13 +685,18 @@ fn send_via_activity(serial: &str, content: &str) -> ClipResult<()> {
     let result = (|| -> ClipResult<()> {
         // Push to device via adb push (pure USB transfer)
         adb::push(serial, &local_temp.to_string_lossy(), &remote_temp)?;
+        // The companion app runs under its own UID and must overwrite this
+        // shell-owned file with the completion marker.
+        adb::shell(serial, &format!("chmod 666 '{}'", remote_temp))?;
 
         // Launch the transparent ClipboardActivity with SET action
+        let ack = format!("{}{}", CLIPBOARD_SET_OK_PREFIX, Uuid::new_v4().simple());
         let cmd = format!(
             "am start -n com.droidlink.companion/.clipboard.ClipboardActivity \
              --es action SET \
-             --es input_path '{}'",
-            remote_temp
+             --es input_path '{}' \
+             --es ack '{}'",
+            remote_temp, ack
         );
         let output = adb::shell(serial, &cmd)?;
 
@@ -689,9 +710,25 @@ fn send_via_activity(serial: &str, content: &str) -> ClipResult<()> {
             ));
         }
 
-        // Wait for the Activity to launch, read file, set clipboard, and finish
-        // Activity 启动、读文件、设剪贴板、关闭需要一点时间
-        std::thread::sleep(std::time::Duration::from_millis(800));
+        // The Activity overwrites the input file with CLIPBOARD_SET_OK after
+        // setting the clipboard. Poll for that instead of assuming 800ms is
+        // enough: the Activity may wait up to 3s for window focus on Android 10+.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut finished = false;
+        while std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let output = adb::shell(serial, &format!("cat '{}' 2>/dev/null", remote_temp))
+                .unwrap_or_default();
+            if strip_line_endings(&output) == ack.as_str() {
+                finished = true;
+                break;
+            }
+        }
+        if !finished {
+            return Err(ClipboardError::Timeout(
+                "ClipboardActivity did not finish setting the clipboard".to_string(),
+            ));
+        }
 
         Ok(())
     })();

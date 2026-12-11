@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime};
 use thiserror::Error;
 use uuid::Uuid;
 use walkdir::WalkDir;
-use xxhash_rust::xxh3::xxh3_64;
+use xxhash_rust::xxh3::Xxh3;
 
 /// ADB file transfer limits (researched):
 ///
@@ -340,8 +340,17 @@ impl FolderSync {
     }
 
     fn hash_local_file(path: &Path) -> Result<String> {
-        let data = std::fs::read(path)?;
-        Ok(format!("{:016x}", xxh3_64(&data)))
+        use std::io::{BufReader, Read};
+        let file = std::fs::File::open(path)?;
+        let mut reader = BufReader::new(file);
+        let mut hasher = Xxh3::with_seed(0);
+        let mut buffer = [0u8; 65536];
+        loop {
+            let n = reader.read(&mut buffer)?;
+            if n == 0 { break; }
+            hasher.update(&buffer[..n]);
+        }
+        Ok(format!("{:016x}", hasher.digest()))
     }
 
     /// Calculate MD5 hash of a local file (for integrity verification against device md5sum)
@@ -420,16 +429,71 @@ impl FolderSync {
                 }
             }
             Err(e) => {
-                // md5sum not available or file gone — fallback: skip integrity check, just rename
-                warn!("MD5 verification unavailable for {}: {}, proceeding without integrity check", temp_remote, e);
+                // md5sum not available — at least verify the transferred size
+                // against the local file before replacing the destination.
+                let local_size = match std::fs::metadata(local_path) {
+                    Ok(metadata) => metadata.len(),
+                    Err(err) => {
+                        let _ = self.db.update_transfer_status(&journal_id, "failed", Some(&err.to_string()));
+                        let _ = self.db.increment_transfer_retry(&journal_id);
+                        let _ = adb::delete_path(serial, &temp_remote);
+                        return Err(FolderSyncError::IoError(err));
+                    }
+                };
+                let size_path = match adb::sanitize_device_path(&temp_remote) {
+                    Ok(path) => path,
+                    Err(err) => {
+                        let msg = err.to_string();
+                        let _ = self.db.update_transfer_status(&journal_id, "failed", Some(&msg));
+                        let _ = self.db.increment_transfer_retry(&journal_id);
+                        let _ = adb::delete_path(serial, &temp_remote);
+                        return Err(FolderSyncError::InvalidPath(msg));
+                    }
+                };
+                let size_cmd = format!("stat -c '%s' '{}' 2>/dev/null", size_path);
+                let remote_size = adb::shell(serial, &size_cmd)
+                    .ok()
+                    .and_then(|out| out.trim().parse::<u64>().ok());
+                match remote_size {
+                    Some(size) if size == local_size => {}
+                    Some(size) => {
+                        let msg = format!("Size mismatch: expected {}, got {}", local_size, size);
+                        let _ = self.db.update_transfer_status(&journal_id, "failed", Some(&msg));
+                        let _ = self.db.increment_transfer_retry(&journal_id);
+                        let _ = adb::delete_path(serial, &temp_remote);
+                        return Err(FolderSyncError::IntegrityError {
+                            expected: format!("{} bytes", local_size),
+                            actual: format!("{} bytes", size),
+                        });
+                    }
+                    None => {
+                        warn!("MD5/size verification unavailable for {}: {}, proceeding without integrity check", temp_remote, e);
+                    }
+                }
             }
         }
 
         // Atomic rename: temp -> final
-        let safe_temp = adb::sanitize_device_path(&temp_remote)
-            .map_err(|e| FolderSyncError::InvalidPath(e.to_string()))?;
-        let safe_final = adb::sanitize_device_path(remote_path)
-            .map_err(|e| FolderSyncError::InvalidPath(e.to_string()))?;
+        let safe_temp = match adb::sanitize_device_path(&temp_remote) {
+            Ok(path) => path,
+            Err(err) => {
+                let msg = err.to_string();
+                let _ = self.db.update_transfer_status(&journal_id, "failed", Some(&msg));
+                let _ = self.db.increment_transfer_retry(&journal_id);
+                let _ = adb::delete_path(serial, &temp_remote);
+                return Err(FolderSyncError::InvalidPath(msg));
+            }
+        };
+        let safe_final = match adb::sanitize_device_path(remote_path) {
+            Ok(path) => path,
+            Err(err) => {
+                let msg = err.to_string();
+                let _ = self.db.update_transfer_status(&journal_id, "failed", Some(&msg));
+                let _ = self.db.increment_transfer_retry(&journal_id);
+                let _ = adb::delete_path(serial, &temp_remote);
+                return Err(FolderSyncError::InvalidPath(msg));
+            }
+        };
         let mv_cmd = format!("mv '{}' '{}'", safe_temp, safe_final);
         match adb::shell(serial, &mv_cmd) {
             Ok(_) => {
@@ -488,7 +552,8 @@ impl FolderSync {
             }
         }
 
-        // Verify local MD5 if we have remote reference hash
+        // Verify local MD5 if we have a remote reference hash. When md5sum is
+        // unavailable, at least verify the transferred size against the scan.
         if let Some(ref expected_md5) = remote_md5 {
             match Self::md5_local_file(Path::new(&temp_local)) {
                 Ok(local_md5) => {
@@ -504,8 +569,33 @@ impl FolderSync {
                     }
                 }
                 Err(e) => {
-                    warn!("Local MD5 calculation failed for {}: {}", temp_local, e);
+                    let msg = format!("Local MD5 calculation failed for {}: {}", temp_local, e);
+                    let _ = self.db.update_transfer_status(&journal_id, "failed", Some(&msg));
+                    let _ = self.db.increment_transfer_retry(&journal_id);
+                    let _ = std::fs::remove_file(&temp_local);
+                    return Err(FolderSyncError::IoError(std::io::Error::other(msg)));
                 }
+            }
+        } else {
+            let actual_size = match std::fs::metadata(&temp_local) {
+                Ok(meta) => meta.len(),
+                Err(e) => {
+                    let msg = format!("Failed to stat downloaded file {}: {}", temp_local, e);
+                    let _ = self.db.update_transfer_status(&journal_id, "failed", Some(&msg));
+                    let _ = self.db.increment_transfer_retry(&journal_id);
+                    let _ = std::fs::remove_file(&temp_local);
+                    return Err(FolderSyncError::IoError(e));
+                }
+            };
+            if actual_size != file_size {
+                let msg = format!("Size mismatch: expected {}, got {}", file_size, actual_size);
+                let _ = self.db.update_transfer_status(&journal_id, "failed", Some(&msg));
+                let _ = self.db.increment_transfer_retry(&journal_id);
+                let _ = std::fs::remove_file(&temp_local);
+                return Err(FolderSyncError::IntegrityError {
+                    expected: format!("{} bytes", file_size),
+                    actual: format!("{} bytes", actual_size),
+                });
             }
         }
 
@@ -554,6 +644,12 @@ impl FolderSync {
                 None => {
                     result.failed += 1;
                     result.errors.push(format!("{}: sync pair {} no longer exists", entry.file_path, entry.pair_id));
+                    let _ = self.db.increment_transfer_retry(&entry.id);
+                    let _ = self.db.update_transfer_status(
+                        &entry.id,
+                        "failed",
+                        Some("sync pair no longer exists"),
+                    );
                     continue;
                 }
             };
@@ -600,6 +696,7 @@ impl FolderSync {
                 Err(e) => {
                     result.failed += 1;
                     result.errors.push(format!("{}: {}", entry.file_path, e));
+                    let _ = self.db.increment_transfer_retry(&entry.id);
                     let _ = self.db.update_transfer_status(&entry.id, "failed", Some(&format!("Recovery failed: {}", e)));
                 }
             }
@@ -1063,6 +1160,10 @@ impl FolderSync {
                     }
                 }
                 ChangeAction::DeleteRemote => {
+                    if block_push {
+                        result.errors.push(format!("Blocked: {} (push to device disabled)", change.relative_path));
+                        continue;
+                    }
                     if let Some(remote) = &change.remote_path {
                         if let Err(e) = Self::version_remote_file(serial, remote, local_path, &change.relative_path) {
                             result.errors.push(format!("DelRemote backup: {} - {}", change.relative_path, e));
@@ -1090,6 +1191,10 @@ impl FolderSync {
                     };
                     match resolved {
                         Some(ChangeAction::PushModified) => {
+                            if block_push {
+                                result.errors.push(format!("Blocked: {} (push to device disabled)", change.relative_path));
+                                continue;
+                            }
                             if let (Some(local), Some(remote)) = (&change.local_path, &change.remote_path) {
                                 if let Some(p) = PathBuf::from(remote).parent() {
                                     let _ = adb::create_dir(serial, p.to_str().unwrap_or(""));
@@ -1406,6 +1511,11 @@ impl FolderSync {
                         pair.id, pc_dirty, android_dirty
                     );
 
+                    // Clear before syncing. If the watcher fires while the sync is
+                    // running, the flag stays set and the change is retried.
+                    dirty_flag.store(false, Ordering::Relaxed);
+                    FolderSync::touch_remote_marker(&serial_owned, &pair.id);
+
                     match fs.sync_pair(&serial_owned, &pair.id) {
                         Ok(result) => {
                             info!(
@@ -1413,12 +1523,9 @@ impl FolderSync {
                                 pair.id, result.pushed, result.pulled,
                                 result.deleted_local + result.deleted_remote
                             );
-                            if result.errors.is_empty() {
-                                dirty_flag.store(false, Ordering::Relaxed);
-                                FolderSync::touch_remote_marker(&serial_owned, &pair.id);
-                            }
                         }
                         Err(e) => {
+                            dirty_flag.store(true, Ordering::Relaxed);
                             warn!("Folder auto-sync failed for pair {}: {}", pair.id, e);
                             if let Some(tx) = &event_tx {
                                 let _ = tx.send(FolderSyncEvent::Error {
@@ -1600,5 +1707,15 @@ mod tests {
         assert_eq!(r.pushed, 0);
         assert_eq!(r.bytes_pushed, 0);
         assert_eq!(r.speed_mbps, 0.0);
+    }
+
+    #[test]
+    fn test_streaming_hash_matches_one_shot() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("large.bin");
+        let data: Vec<u8> = (0..200_000).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        let expected = format!("{:016x}", xxhash_rust::xxh3::xxh3_64(&data));
+        assert_eq!(FolderSync::hash_local_file(&path).unwrap(), expected);
     }
 }

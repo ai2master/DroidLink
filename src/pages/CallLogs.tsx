@@ -139,6 +139,7 @@ export const CallLogs: React.FC = () => {
     try {
       const history = await tauriInvoke<Version[]>('get_version_history', {
         dataType: 'call_logs',
+        deviceSerial: connectedDevice?.serial,
       });
       setVersionHistory(history || []);
     } catch (error) {

@@ -163,6 +163,7 @@ export const Contacts: React.FC = () => {
       const history = await tauriInvoke<Version[]>('get_version_history', {
         dataType: 'contacts',
         itemId: contactId,
+        deviceSerial: connectedDevice?.serial,
       });
       setVersions((prev) => ({ ...prev, [contactId]: history || [] }));
     } catch (error) {

@@ -228,7 +228,13 @@ impl ScrcpyManager {
             cmd.arg("--max-size").arg(opts.max_size.to_string());
         }
         if opts.bit_rate > 0 {
-            cmd.arg("--video-bit-rate").arg(format!("{}M", opts.bit_rate / 1_000_000));
+            let mbps = opts.bit_rate as f64 / 1_000_000.0;
+            let value = if (mbps.fract()).abs() < f64::EPSILON {
+                format!("{}M", mbps as u64)
+            } else {
+                format!("{:.1}M", mbps)
+            };
+            cmd.arg("--video-bit-rate").arg(value);
         }
         if opts.max_fps > 0 {
             cmd.arg("--max-fps").arg(opts.max_fps.to_string());

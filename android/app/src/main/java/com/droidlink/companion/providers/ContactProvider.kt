@@ -276,7 +276,7 @@ class ContactProvider(private val context: Context) {
         }
 
         fun build(): Contact {
-            val hashString = "$id|$displayName|${phoneNumbers.joinToString(",")}|${emails.joinToString(",")}|${organization ?: ""}"
+            val hashString = "$id|$displayName|${phoneNumbers.joinToString(",")}|${emails.joinToString(",")}|${organization ?: ""}|${photoUri ?: ""}"
             val bytes = MessageDigest.getInstance("MD5").digest(hashString.toByteArray())
             val hash = bytes.joinToString("") { "%02x".format(it) }
 

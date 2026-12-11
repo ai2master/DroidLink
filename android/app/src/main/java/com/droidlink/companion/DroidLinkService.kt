@@ -83,6 +83,9 @@ class DroidLinkService : Service() {
     }
 
     private fun startContentObservers() {
+        if (contentObserverManager != null) {
+            return
+        }
         contentObserverManager = ContentObserverManager(this).apply {
             registerObservers()
         }

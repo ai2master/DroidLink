@@ -87,6 +87,7 @@ export default function FolderSync() {
   const toast = useToast();
   const { confirm } = useConfirm();
   const device = useStore((s) => s.connectedDevice);
+  const deviceSerial = device?.serial;
   const [pairs, setPairs] = useState<SyncPair[]>([]);
   const [loading, setLoading] = useState(false);
   const [addVisible, setAddVisible] = useState(false);
@@ -131,13 +132,13 @@ export default function FolderSync() {
     setLoading(true);
     try {
       const result = await tauriInvoke<SyncPair[]>('get_folder_sync_pairs');
-      setPairs(result);
+      setPairs(deviceSerial ? result.filter((p) => p.deviceSerial === deviceSerial) : []);
     } catch (err: any) {
       toastRef.current.error(tRef.current('folderSync.loadFailed', { error: err }));
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [deviceSerial]);
 
   const loadTransferInfo = useCallback(async () => {
     if (!device) return;

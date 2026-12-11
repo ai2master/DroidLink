@@ -5,6 +5,8 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -151,6 +153,9 @@ class MainActivity : ComponentActivity() {
             startService(intent)
         }
         isServiceRunning = true
+        // `startService` returns before onCreate/onStartCommand have necessarily
+        // run. Re-check shortly so the UI reflects an actual start failure.
+        Handler(Looper.getMainLooper()).postDelayed({ checkServiceStatus() }, 500)
     }
 
     // 停止服务 / Stop service

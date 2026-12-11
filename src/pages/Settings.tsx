@@ -234,12 +234,15 @@ export const Settings: React.FC = () => {
       });
 
       // 更新工具路径（单独保存，避免覆盖） / Update tool paths (separate save to avoid conflicts)
-      await tauriInvoke('update_tool_paths', {
+      const toolResult = await tauriInvoke<{ success: boolean; error?: string }>('update_tool_paths', {
         adbSource,
         adbCustomPath: adbCustomPath || null,
         scrcpySource,
         scrcpyCustomPath: scrcpyCustomPath || null,
       });
+      if (!toolResult?.success) {
+        throw new Error(toolResult?.error || t('settings.invalidToolPath'));
+      }
 
       // 刷新 ADB 信息 / Refresh ADB info
       await loadSystemInfo();
@@ -247,7 +250,7 @@ export const Settings: React.FC = () => {
       setChanged(false);
       toast.success(t('common.success'));
     } catch (error) {
-      toast.error(t('common.error'));
+      toast.error(error instanceof Error ? error.message : t('common.error'));
     } finally {
       setSaving(false);
     }

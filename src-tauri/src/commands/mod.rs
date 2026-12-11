@@ -34,27 +34,34 @@ pub async fn get_contacts(serial: String, state: State<'_, AppState>) -> Result<
 }
 
 #[tauri::command]
-pub async fn get_contact_history(_serial: String, contact_id: String, state: State<'_, AppState>) -> Result<Value, String> {
-    let history = state.db.get_version_history("contacts", Some(&contact_id), 50).map_err(|e| e.to_string())?;
+pub async fn get_contact_history(serial: String, contact_id: String, state: State<'_, AppState>) -> Result<Value, String> {
+    let history = state.db.get_version_history("contacts", Some(&contact_id), Some(&serial), 50).map_err(|e| e.to_string())?;
     Ok(serde_json::to_value(&history).unwrap())
 }
 
 #[tauri::command]
 pub async fn delete_contact(serial: String, contact_id: String, state: State<'_, AppState>) -> Result<(), String> {
+    // 安全：验证 contact_id 只包含数字 / Security: validate contact_id is numeric only
+    if contact_id.is_empty() || !contact_id.chars().all(|c| c.is_ascii_digit()) {
+        return Err("Invalid contact ID: must be non-empty and numeric".to_string());
+    }
+
     // Get current data for version history
     let contacts = state.db.get_contacts(&serial).map_err(|e| e.to_string())?;
-    let current = contacts.iter().find(|c| c.contact_id == contact_id);
-    if let Some(c) = current {
-        let before = serde_json::to_value(c).unwrap();
-        state.version_manager.create_version(&serial, "contacts", Some(&contact_id), "delete", Some(&before), None, "desktop", Some("Contact deleted from desktop")).map_err(|e| e.to_string())?;
-    }
-    // 安全：验证 contact_id 只包含数字 / Security: validate contact_id is numeric only
-    if !contact_id.chars().all(|c| c.is_ascii_digit()) {
-        return Err("Invalid contact ID: must be numeric".to_string());
-    }
-    // Delete from device
+    let current = contacts.iter().find(|c| c.contact_id == contact_id)
+        .ok_or_else(|| format!("Contact not found: {}", contact_id))?;
+    let before = serde_json::to_value(current).unwrap();
+    state.version_manager.create_version(&serial, "contacts", Some(&contact_id), "delete", Some(&before), None, "desktop", Some("Contact deleted from desktop")).map_err(|e| e.to_string())?;
+
+    // Delete from device first. If this fails, keep the local record so the user
+    // can retry instead of silently diverging from the phone.
     let cmd = format!("content delete --uri content://com.android.contacts/contacts/{}", contact_id);
-    let _ = adb::shell(&serial, &cmd);
+    let output = adb::shell(&serial, &cmd)
+        .map_err(|e| format!("Failed to delete contact from device: {}", e))?;
+    if output.contains("Error") || output.contains("Exception") {
+        return Err(format!("Failed to delete contact from device: {}", output.trim()));
+    }
+
     // Delete from local db
     state.db.delete_contact(&serial, &contact_id).map_err(|e| e.to_string())?;
     Ok(())
@@ -225,8 +232,15 @@ pub async fn set_sync_config(config: Value, state: State<'_, AppState>) -> Resul
 // ========== Version History Commands ==========
 
 #[tauri::command]
-pub async fn get_version_history(data_type: String, item_id: Option<String>, state: State<'_, AppState>) -> Result<Value, String> {
-    let history = state.version_manager.get_history(&data_type, item_id.as_deref(), 100).map_err(|e| e.to_string())?;
+pub async fn get_version_history(
+    data_type: String,
+    item_id: Option<String>,
+    device_serial: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    let history = state.version_manager
+        .get_history(&data_type, item_id.as_deref(), device_serial.as_deref(), 100)
+        .map_err(|e| e.to_string())?;
     Ok(serde_json::to_value(&history).unwrap())
 }
 
@@ -584,8 +598,16 @@ pub async fn remove_folder_sync_pair(pair_id: String, state: State<'_, AppState>
 pub async fn trigger_folder_sync(pair_id: String, state: State<'_, AppState>) -> Result<Value, String> {
     // Get the pair info
     let pairs = state.db.get_folder_sync_pairs(None).map_err(|e| e.to_string())?;
-    let pair = pairs.iter().find(|p| p.id == pair_id).ok_or("Sync pair not found")?;
-    let result = state.folder_sync.sync_pair(&pair.device_serial, &pair_id).map_err(|e| e.to_string())?;
+    let pair = pairs.into_iter().find(|p| p.id == pair_id).ok_or("Sync pair not found")?;
+    let serial = pair.device_serial;
+    let folder_sync = state.folder_sync.clone();
+
+    // sync_pair performs blocking ADB/file I/O; keep it off the async runtime.
+    let result = tokio::task::spawn_blocking(move || folder_sync.sync_pair(&serial, &pair_id))
+        .await
+        .map_err(|e| format!("Sync task failed: {}", e))?
+        .map_err(|e| e.to_string())?;
+
     Ok(serde_json::to_value(&result).unwrap())
 }
 
@@ -1118,6 +1140,12 @@ pub async fn check_companion_app(serial: String, app_handle: tauri::AppHandle) -
     let resource_dir = app_handle.path().resource_dir()
         .map_err(|e| format!("Failed to get resource dir: {}", e))?;
     let bundled_info = get_bundled_companion_info(&resource_dir);
+    // Use the same user-facing string as the connection check (MAJOR.MINOR.BUILD),
+    // not the base version from version.txt.
+    let bundled_version = get_bundled_companion_version_public(&resource_dir);
+    let bundled_build = bundled_info.as_ref()
+        .and_then(|info| info.get("build").and_then(|v| v.as_u64()))
+        .unwrap_or(0);
 
     // 第 5 步：协议版本判断 / Step 5: Protocol version check
     // 核心逻辑：只有协议不兼容才提示更新，内部优化无需更新
@@ -1126,39 +1154,53 @@ pub async fn check_companion_app(serial: String, app_handle: tauri::AppHandle) -
         // 有协议版本：直接比较。设备版本 < Desktop 版本 → 不兼容
         // Has protocol version: direct compare. Device < Desktop → incompatible
         Some(dev_proto) => dev_proto < PROTOCOL_VERSION,
-        // 无法获取协议版本（旧版 Companion 没有此字段）→ 回退到字符串比较
-        // Cannot get protocol version (old companion lacks this field) → fallback to string compare
-        None => {
-            let bundled_version = bundled_info.as_ref()
-                .and_then(|info| info.get("version").and_then(|v| v.as_str()))
-                .unwrap_or("");
-            !device_version.is_empty() && !bundled_version.is_empty() && device_version != bundled_version
-        }
+        // 无法获取协议版本（旧版 Companion 没有此字段）→ 回退到版本号比较
+        // Cannot get protocol version (old companion lacks this field) → fallback to version comparison
+        None => companion_needs_update(&device_version, &bundled_version),
     };
 
     // 组装返回数据 / Assemble return data
-    let bundled_version = bundled_info.as_ref()
-        .and_then(|info| info.get("version").and_then(|v| v.as_str()))
-        .unwrap_or("")
-        .to_string();
-    let bundled_build = bundled_info.as_ref()
-        .and_then(|info| info.get("build").and_then(|v| v.as_u64()))
-        .unwrap_or(0);
-
     Ok(serde_json::json!({
         "installed": true,
         "deviceVersion": device_version,
-        "bundledVersion": if bundled_version.is_empty() {
-            // 回退到旧版纯文本 version.txt / Fallback to legacy plain text version.txt
-            get_bundled_companion_version_legacy(&resource_dir)
-        } else {
-            bundled_version
-        },
+        "bundledVersion": bundled_version,
         "bundledBuild": bundled_build,
         "needsUpdate": needs_update,
         "protocolVersion": PROTOCOL_VERSION,
         "deviceProtocolVersion": device_protocol,
     }))
+}
+
+/// Compare dotted numeric versions. Returns None when either side is not a
+/// plain MAJOR.MINOR.PATCH-ish version string.
+fn dotted_version_parts(version: &str) -> Option<Vec<u64>> {
+    let trimmed = version.trim().trim_start_matches('v');
+    let parts: Vec<u64> = trimmed.split('.').map(|p| p.parse().ok()).collect::<Option<_>>()?;
+    if parts.is_empty() { None } else { Some(parts) }
+}
+
+/// True when the bundled companion is newer than the installed one.
+/// Never reports a downgrade as an update.
+pub fn companion_needs_update(device_version: &str, bundled_version: &str) -> bool {
+    if device_version.is_empty() || bundled_version.is_empty() {
+        return false;
+    }
+    match (dotted_version_parts(device_version), dotted_version_parts(bundled_version)) {
+        (Some(device), Some(bundled)) => {
+            let len = device.len().max(bundled.len());
+            for i in 0..len {
+                let d = device.get(i).copied().unwrap_or(0);
+                let b = bundled.get(i).copied().unwrap_or(0);
+                if d != b {
+                    return d < b;
+                }
+            }
+            false
+        }
+        // Unknown format: keep the legacy behavior so old companions can still
+        // be prompted, but do not treat exactly-equal versions as updates.
+        _ => device_version.trim() != bundled_version.trim(),
+    }
 }
 
 /// 公开接口：从设备获取 Companion 协议版本号
@@ -1201,9 +1243,17 @@ pub fn get_device_protocol_version_public(serial: &str) -> Option<u32> {
 ///   - 临时文件使用 /data/local/tmp/ 目录，ADB 有写入权限
 ///     Temp file uses /data/local/tmp/ directory, ADB has write permission
 fn get_device_protocol_version(serial: &str) -> Option<u32> {
-    // 使用不同于其他导出操作的临时文件，避免文件冲突
-    // Use a different temp file than other export operations to avoid file conflicts
-    let tmp_path = "/data/local/tmp/.droidlink_proto_check.json";
+    // Unique temp file per probe so concurrent device checks cannot overwrite
+    // each other's response.
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = format!(
+        "/data/local/tmp/.droidlink_proto_check_{}_{}.json",
+        std::process::id(),
+        nonce
+    );
 
     // The app UID cannot create files in /data/local/tmp; create it as shell first.
     let _ = adb::shell(serial, &format!(
@@ -1219,23 +1269,30 @@ fn get_device_protocol_version(serial: &str) -> Option<u32> {
         tmp_path
     ));
 
-    std::thread::sleep(std::time::Duration::from_millis(300));
-
-    let output = adb::shell(serial, &format!("cat '{}' 2>/dev/null", tmp_path));
-    let _ = adb::shell(serial, &format!("rm -f '{}' 2>/dev/null", tmp_path));
-
-    if let Ok(output) = output {
+    let mut protocol_version = None;
+    for _ in 0..20 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let output = match adb::shell(serial, &format!("cat '{}' 2>/dev/null", tmp_path)) {
+            Ok(output) => output,
+            Err(_) => continue,
+        };
         // `am broadcast` may prepend status text containing braces, so try each
         // object start until one parses as the companion's JSON response.
         for (json_start, _) in output.match_indices('{') {
             if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&output[json_start..]) {
                 if let Some(version) = parsed.get("protocolVersion").and_then(|v| v.as_u64()) {
-                    return Some(version as u32);
+                    protocol_version = Some(version as u32);
+                    break;
                 }
             }
         }
+        if protocol_version.is_some() {
+            break;
+        }
     }
-    None
+
+    let _ = adb::shell(serial, &format!("rm -f '{}' 2>/dev/null", tmp_path));
+    protocol_version
 }
 
 /// 通过 ADB 安装 companion APK 到手机（用户已同意后调用）
@@ -1268,7 +1325,7 @@ pub async fn install_companion_app(serial: String, app_handle: tauri::AppHandle)
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
 
-    if stdout.contains("Success") {
+    if output.status.success() && stdout.contains("Success") {
         log::info!("Companion app installed successfully on {}", serial);
         Ok(serde_json::json!({
             "success": true,
@@ -1576,17 +1633,32 @@ pub async fn start_companion_service(serial: String) -> Result<Value, String> {
         "am startservice -n com.droidlink.companion/.DroidLinkService 2>&1")
         .map_err(|e| e.to_string())?;
 
-    let success = !result.contains("Error") && !result.contains("SecurityException");
+    let mut success = !result.contains("Error") && !result.contains("SecurityException");
+
+    // `am startservice` can return without an error even when the service is
+    // immediately killed. Confirm via dumpsys before reporting success.
+    if success {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        success = adb::shell(&serial,
+            "dumpsys activity services com.droidlink.companion/.DroidLinkService 2>/dev/null")
+            .map(|out| out.contains("ServiceRecord") && !out.contains("(nothing)"))
+            .unwrap_or(false);
+    }
 
     // If direct startservice fails (Android 8+ background restriction), launch the app instead
     if !success {
         let _ = adb::shell(&serial,
             "am start -n com.droidlink.companion/.MainActivity 2>&1");
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        success = adb::shell(&serial,
+            "dumpsys activity services com.droidlink.companion/.DroidLinkService 2>/dev/null")
+            .map(|out| out.contains("ServiceRecord") && !out.contains("(nothing)"))
+            .unwrap_or(false);
     }
 
     Ok(serde_json::json!({
-        "success": success || true,
-        "message": if success { "Service started" } else { "Launched companion app (Android 8+ requires foreground start)" },
+        "success": success,
+        "message": if success { "Service started" } else { "Could not confirm companion service start" },
     }))
 }
 
@@ -1627,20 +1699,39 @@ pub async fn update_tool_paths(
     state: State<'_, AppState>,
     app_handle: tauri::AppHandle,
 ) -> Result<Value, String> {
-    // 保存设置到数据库 / Save settings to database
-    state.db.set_setting("adb_source", &adb_source).map_err(|e| e.to_string())?;
-    state.db.set_setting("adb_custom_path", adb_custom_path.as_deref().unwrap_or("")).map_err(|e| e.to_string())?;
-    state.db.set_setting("scrcpy_source", &scrcpy_source).map_err(|e| e.to_string())?;
-    state.db.set_setting("scrcpy_custom_path", scrcpy_custom_path.as_deref().unwrap_or("")).map_err(|e| e.to_string())?;
+    // Validate scrcpy first, but do not persist anything until ADB initialized
+    // successfully. Otherwise a bad path can leave the app unable to restart.
+    if let Some(path) = scrcpy_custom_path.as_deref() {
+        if !path.is_empty() && !crate::scrcpy::validate_scrcpy_path(path) {
+            return Ok(serde_json::json!({
+                "success": false,
+                "error": format!("Invalid scrcpy path: {}", path),
+            }));
+        }
+    }
 
     // 重新初始化 ADB / Reinitialize ADB
     let resource_dir = app_handle.path().resource_dir()
         .map_err(|e| format!("Failed to get resource dir: {}", e))?;
-    let adb_result = crate::adb::init_adb(
+    let adb_info = match crate::adb::init_adb(
         &resource_dir,
         &adb_source,
         adb_custom_path.as_deref().unwrap_or(""),
-    );
+    ) {
+        Ok(info) => info,
+        Err(e) => {
+            return Ok(serde_json::json!({
+                "success": false,
+                "error": e.to_string(),
+            }));
+        }
+    };
+
+    // Only persist after validation/initialization succeeded.
+    state.db.set_setting("adb_source", &adb_source).map_err(|e| e.to_string())?;
+    state.db.set_setting("adb_custom_path", adb_custom_path.as_deref().unwrap_or("")).map_err(|e| e.to_string())?;
+    state.db.set_setting("scrcpy_source", &scrcpy_source).map_err(|e| e.to_string())?;
+    state.db.set_setting("scrcpy_custom_path", scrcpy_custom_path.as_deref().unwrap_or("")).map_err(|e| e.to_string())?;
 
     // 更新 scrcpy 设置 / Update scrcpy settings
     crate::scrcpy::set_scrcpy_source(&scrcpy_source);
@@ -1650,16 +1741,10 @@ pub async fn update_tool_paths(
         }
     }
 
-    match adb_result {
-        Ok(info) => Ok(serde_json::json!({
-            "success": true,
-            "adb": serde_json::to_value(&info).unwrap(),
-        })),
-        Err(e) => Ok(serde_json::json!({
-            "success": false,
-            "error": e.to_string(),
-        })),
-    }
+    Ok(serde_json::json!({
+        "success": true,
+        "adb": serde_json::to_value(&adb_info).unwrap(),
+    }))
 }
 
 /// 验证工具路径是否有效
@@ -1776,6 +1861,14 @@ mod tests {
     #[test]
     fn test_protocol_version_constant() {
         assert!(PROTOCOL_VERSION >= 1);
+    }
+
+    #[test]
+    fn test_companion_needs_update_never_downgrades() {
+        assert!(companion_needs_update("2.0.71", "2.0.72"));
+        assert!(!companion_needs_update("2.0.72", "2.0.72"));
+        assert!(!companion_needs_update("2.0.73", "2.0.72"));
+        assert!(!companion_needs_update("", "2.0.72"));
     }
 
     #[test]

@@ -43,7 +43,7 @@ export default function Transfer() {
   const [receiving, setReceiving] = useState(false);
   const [fileSending, setFileSending] = useState(false);
   const [receiveDialogOpen, setReceiveDialogOpen] = useState(false);
-  const [receiveDevicePath, setReceiveDevicePath] = useState('/sdcard/');
+  const [receiveDevicePath, setReceiveDevicePath] = useState('');
   const [transferHistory, setTransferHistory] = useState<Array<{
     type: string; name: string; time: string; direction: string; method?: string; size?: string;
   }>>([]);
@@ -51,6 +51,7 @@ export default function Transfer() {
   const methodLabels: Record<string, string> = {
     broadcast: t('transfer.broadcast'),
     file_transfer: t('transfer.fileRelay'),
+    activity: 'Activity',
   };
 
   useEffect(() => {
@@ -192,20 +193,24 @@ export default function Transfer() {
   };
 
   const handleReceiveFile = () => {
-    setReceiveDevicePath('/sdcard/');
+    setReceiveDevicePath('');
     setReceiveDialogOpen(true);
   };
 
   const handleReceiveConfirm = async () => {
-    if (!receiveDevicePath.trim()) return;
+    const remotePath = receiveDevicePath.trim();
+    const fileName = remotePath.split('/').filter(Boolean).pop();
+    if (!fileName || remotePath.endsWith('/')) {
+      toast.error(t('transfer.enterDevicePath'));
+      return;
+    }
     setReceiveDialogOpen(false);
     try {
       const savePath = await open({ directory: true, title: t('transfer.selectSaveLocation') });
       if (!savePath) return;
       setFileSending(true);
-      const fileName = receiveDevicePath.split('/').pop() || 'file';
       const localPath = `${savePath}/${fileName}`;
-      await tauriInvoke('receive_file_from_device', { serial: device.serial, remotePath: receiveDevicePath, localPath });
+      await tauriInvoke('receive_file_from_device', { serial: device.serial, remotePath, localPath });
       toast.success(t('transfer.fileReceived', { name: fileName }));
       setTransferHistory((prev) => [{
         type: 'file', name: fileName, time: new Date().toLocaleTimeString(), direction: 'receive',

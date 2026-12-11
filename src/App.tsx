@@ -21,7 +21,6 @@ function App() {
   const currentPage = useStore((s) => s.currentPage);
   const addDevice = useStore((s) => s.addDevice);
   const removeDevice = useStore((s) => s.removeDevice);
-  const setCompanionInstalled = useStore((s) => s.setCompanionInstalled);
   const setCompanionStatus = useStore((s) => s.setCompanionStatus);
   const updateSyncStatus = useStore((s) => s.updateSyncStatus);
   const setClipboardContent = useStore((s) => s.setClipboardContent);
@@ -244,7 +243,18 @@ function App() {
         deviceName={companionDeviceName}
         mode={companionPromptMode}
         onClose={() => setCompanionPromptVisible(false)}
-        onInstalled={() => { setCompanionInstalled(true); setCompanionPromptVisible(false); }}
+        onInstalled={() => {
+          const existing = useStore.getState().companionStatuses[companionDeviceSerial];
+          setCompanionStatus(companionDeviceSerial, {
+            installed: true,
+            deviceVersion: existing?.deviceVersion ?? '',
+            bundledVersion: existing?.bundledVersion ?? '',
+            needsUpdate: false,
+            protocolVersion: existing?.protocolVersion,
+            deviceProtocolVersion: existing?.deviceProtocolVersion,
+          });
+          setCompanionPromptVisible(false);
+        }}
       />
     </div>
   );

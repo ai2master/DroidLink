@@ -45,12 +45,14 @@ class ClipboardActivity : Activity() {
         const val EXTRA_OUTPUT_PATH = "output_path"
         const val EXTRA_INPUT_PATH = "input_path"
         const val EXTRA_TEXT = "text"
+        const val EXTRA_ACK = "ack"
         const val ACTION_GET = "GET"
         const val ACTION_SET = "SET"
         const val ACTION_SET_TEXT = "SET_TEXT"
         private const val DEFAULT_OUTPUT_PATH = "/data/local/tmp/.droidlink_clipboard_out"
         private const val DEFAULT_INPUT_PATH = "/data/local/tmp/.droidlink_clipboard"
         private const val FOCUS_TIMEOUT_MS = 3000L
+        const val CLIPBOARD_SET_OK = "DROIDLINK_CLIPBOARD_SET_OK"
     }
 
     private var operationDone = false
@@ -182,8 +184,11 @@ class ClipboardActivity : Activity() {
             val clip = ClipData.newPlainText("DroidLink", text)
             clipboardManager.setPrimaryClip(clip)
 
-            // Clean up temp file
-            file.delete()
+            // The app UID cannot unlink shell-owned files in /data/local/tmp.
+            // Overwrite the input file with an acknowledgement instead; the
+            // desktop polls for this value before deleting the file.
+            val ack = intent.getStringExtra(EXTRA_ACK) ?: CLIPBOARD_SET_OK
+            ClipboardFiles.writeTextDurably(file, ack)
 
             Log.i(TAG, "Clipboard set from file $inputPath (${text.length} chars)")
         } catch (e: Exception) {

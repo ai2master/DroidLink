@@ -188,14 +188,15 @@ impl VersionManager {
         &self,
         data_type: &str,
         item_id: Option<&str>,
+        device_serial: Option<&str>,
         limit: i64,
     ) -> Result<Vec<VersionRecord>> {
         debug!(
-            "Getting history for {} (item_id: {:?}, limit: {})",
-            data_type, item_id, limit
+            "Getting history for {} (item_id: {:?}, device: {:?}, limit: {})",
+            data_type, item_id, device_serial, limit
         );
 
-        self.db.get_version_history(data_type, item_id, limit)
+        self.db.get_version_history(data_type, item_id, device_serial, limit)
             .map_err(|e| VersionError::Database(e.to_string()))
     }
 

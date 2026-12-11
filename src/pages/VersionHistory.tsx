@@ -4,6 +4,7 @@ import {
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { tauriInvoke } from '../utils/tauri';
+import { useStore } from '../stores/useStore';
 import { formatDate, safeJsonParse } from '../utils/format';
 import { VersionPreview } from '../components/VersionPreview';
 import { VersionDiffView } from '../components/VersionDiffView';
@@ -64,6 +65,7 @@ export const VersionHistory: React.FC = () => {
   const { t } = useTranslation();
   const toast = useToast();
   const { confirm } = useConfirm();
+  const { connectedDevice } = useStore();
   const [versions, setVersions] = useState<Record<DataType, Version[]>>({
     contacts: [],
     messages: [],
@@ -87,12 +89,15 @@ export const VersionHistory: React.FC = () => {
 
   useEffect(() => {
     loadVersions(activeTab);
-  }, [activeTab]);
+  }, [activeTab, connectedDevice?.serial]);
 
   const loadVersions = async (dataType: DataType) => {
     setLoading(true);
     try {
-      const data = await tauriInvoke<Version[]>('get_version_history', { dataType });
+      const data = await tauriInvoke<Version[]>('get_version_history', {
+        dataType,
+        deviceSerial: connectedDevice?.serial,
+      });
       setVersions((prev) => ({ ...prev, [dataType]: data || [] }));
     } catch (error) {
       console.error('Failed to load version history:', error);

@@ -169,6 +169,7 @@ export const Messages: React.FC = () => {
     try {
       const history = await tauriInvoke<Version[]>('get_version_history', {
         dataType: 'messages',
+        deviceSerial: connectedDevice?.serial,
       });
       setVersionHistory(history || []);
     } catch (error) {
