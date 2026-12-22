@@ -8,6 +8,7 @@
 // - TcpStream 仅用于检测本机 ADB 服务器守护进程 (TcpStream only for local ADB server daemon detection)
 
 pub mod adb;
+pub mod backup;
 pub mod clipboard;
 pub mod commands;
 pub mod db;
