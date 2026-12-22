@@ -16,6 +16,11 @@ on:
         required: false
         default: false
         type: boolean
+      lockfile_artifact:
+        description: 'Upload the resolved Cargo.lock as an artifact'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -128,6 +133,14 @@ jobs:
       - name: Run clippy
         working-directory: src-tauri
         run: cargo clippy --lib -- -D warnings 2>&1
+
+      - name: Upload Cargo.lock
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.lockfile_artifact }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: Cargo.lock
+          path: src-tauri/Cargo.lock
+          if-no-files-found: error
 
   # =====================================================================
   # Job 3: Android Companion 构建检查
