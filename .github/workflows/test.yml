@@ -10,6 +10,12 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      rust_only:
+        description: 'Run only the Rust test and clippy job'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -30,6 +36,7 @@ jobs:
   # =====================================================================
   frontend-test:
     name: Frontend Tests
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.rust_only) }}
     runs-on: ubuntu-22.04
     timeout-minutes: 10
 
@@ -128,6 +135,7 @@ jobs:
   # =====================================================================
   android-check:
     name: Android Build Check
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.rust_only) }}
     runs-on: ubuntu-22.04
     timeout-minutes: 15
 
@@ -175,6 +183,7 @@ jobs:
   # =====================================================================
   version-check:
     name: Version Consistency
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.rust_only) }}
     runs-on: ubuntu-22.04
     timeout-minutes: 5
 
@@ -286,6 +295,7 @@ jobs:
   # =====================================================================
   gui-smoke-test:
     name: GUI Smoke Test (Linux)
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.rust_only) }}
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     needs: [frontend-test, rust-test]
