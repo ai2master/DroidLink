@@ -33,6 +33,7 @@ pub struct ContactRecord {
     pub last_synced: String,
     pub created_at: String,
     pub updated_at: String,
+    pub natural_key: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,6 +53,7 @@ pub struct MessageRecord {
     pub hash: String,
     pub last_synced: String,
     pub created_at: String,
+    pub natural_key: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,6 +70,7 @@ pub struct CallLogRecord {
     pub hash: String,
     pub last_synced: String,
     pub created_at: String,
+    pub natural_key: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -181,6 +184,21 @@ impl Database {
         &self.data_path
     }
 
+    pub(crate) fn conn(&self) -> parking_lot::MutexGuard<'_, Connection> {
+        self.conn.lock()
+    }
+
+    pub fn transaction<T>(
+        &self,
+        f: impl FnOnce(&rusqlite::Transaction<'_>) -> DbResult<T>,
+    ) -> DbResult<T> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let value = f(&tx)?;
+        tx.commit()?;
+        Ok(value)
+    }
+
     pub fn checkpoint(&self) -> DbResult<()> {
         let conn = self.conn.lock();
         conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
@@ -212,6 +230,7 @@ impl Database {
                 photo_uri TEXT DEFAULT '',
                 raw_data TEXT DEFAULT '{}',
                 hash TEXT DEFAULT '',
+                natural_key TEXT DEFAULT '',
                 last_synced TEXT,
                 created_at TEXT DEFAULT (datetime('now')),
                 updated_at TEXT DEFAULT (datetime('now')),
@@ -231,6 +250,7 @@ impl Database {
                 msg_type INTEGER DEFAULT 0,
                 read INTEGER DEFAULT 0,
                 hash TEXT DEFAULT '',
+                natural_key TEXT DEFAULT '',
                 last_synced TEXT,
                 created_at TEXT DEFAULT (datetime('now')),
                 UNIQUE(device_serial, message_id)
@@ -246,6 +266,7 @@ impl Database {
                 date TEXT DEFAULT '',
                 duration INTEGER DEFAULT 0,
                 hash TEXT DEFAULT '',
+                natural_key TEXT DEFAULT '',
                 last_synced TEXT,
                 created_at TEXT DEFAULT (datetime('now')),
                 UNIQUE(device_serial, call_id)
@@ -326,6 +347,63 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_transfer_journal_pair ON transfer_journal(pair_id, status);
             CREATE INDEX IF NOT EXISTS idx_transfer_journal_serial ON transfer_journal(device_serial, status);
 
+            CREATE TABLE IF NOT EXISTS backup_checkpoints (
+              id TEXT PRIMARY KEY,
+              device_serial TEXT NOT NULL,
+              seq INTEGER NOT NULL,
+              path TEXT NOT NULL,
+              merkle_root TEXT NOT NULL,
+              counts TEXT NOT NULL DEFAULT '{}',
+              trigger TEXT NOT NULL,
+              size_bytes INTEGER NOT NULL DEFAULT 0,
+              created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS backup_changesets (
+              id TEXT PRIMARY KEY,
+              device_serial TEXT NOT NULL,
+              seq INTEGER NOT NULL,
+              parent_seq INTEGER NOT NULL,
+              path TEXT NOT NULL,
+              op_counts TEXT NOT NULL DEFAULT '{}',
+              sha256 TEXT NOT NULL,
+              chain_hash TEXT NOT NULL,
+              origin TEXT NOT NULL DEFAULT 'sync',
+              size_bytes INTEGER NOT NULL DEFAULT 0,
+              created_at TEXT NOT NULL,
+              UNIQUE(device_serial, seq)
+            );
+
+            CREATE TABLE IF NOT EXISTS backup_snapshots (
+              id TEXT PRIMARY KEY,
+              device_serial TEXT NOT NULL,
+              checkpoint_id TEXT NOT NULL,
+              target_seq INTEGER NOT NULL,
+              chain_hash TEXT NOT NULL,
+              counts TEXT NOT NULL DEFAULT '{}',
+              trigger TEXT NOT NULL,
+              pinned INTEGER NOT NULL DEFAULT 0,
+              created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS record_history (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              device_serial TEXT NOT NULL,
+              data_type TEXT NOT NULL,
+              natural_key TEXT NOT NULL,
+              seq INTEGER NOT NULL,
+              op TEXT NOT NULL,
+              content_hash TEXT NOT NULL,
+              changeset_id TEXT NOT NULL,
+              record_offset INTEGER,
+              created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_record_history_item
+              ON record_history(device_serial, data_type, natural_key, seq);
+            CREATE INDEX IF NOT EXISTS idx_backup_changesets_serial_seq ON backup_changesets(device_serial, seq);
+            CREATE INDEX IF NOT EXISTS idx_backup_snapshots_serial_seq ON backup_snapshots(device_serial, target_seq);
+            CREATE INDEX IF NOT EXISTS idx_backup_checkpoints_serial_seq ON backup_checkpoints(device_serial, seq);
+
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
                 value TEXT
@@ -366,6 +444,66 @@ impl Database {
              WHERE created_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] [0-9][0-9]:[0-9][0-9]:[0-9][0-9]'",
             [],
         )?;
+
+        fn ensure_column(conn: &Connection, table: &str, column: &str, ddl: &str) -> DbResult<()> {
+            let mut stmt = conn.prepare(&format!("PRAGMA table_info({})", table))?;
+            let exists = stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<SqlResult<Vec<_>>>()?
+                .iter()
+                .any(|name| name == column);
+            if !exists {
+                conn.execute(&format!("ALTER TABLE {} ADD COLUMN {}", table, ddl), [])?;
+            }
+            Ok(())
+        }
+
+        ensure_column(&conn, "contacts", "natural_key", "natural_key TEXT DEFAULT ''")?;
+        ensure_column(&conn, "messages", "natural_key", "natural_key TEXT DEFAULT ''")?;
+        ensure_column(&conn, "call_logs", "natural_key", "natural_key TEXT DEFAULT ''")?;
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_contacts_natural_key ON contacts(device_serial, natural_key);
+             CREATE INDEX IF NOT EXISTS idx_messages_natural_key ON messages(device_serial, natural_key);
+             CREATE INDEX IF NOT EXISTS idx_call_logs_natural_key ON call_logs(device_serial, natural_key);",
+        )?;
+
+        fn backfill_natural_keys(conn: &Connection) -> DbResult<()> {
+            let mut stmt = conn.prepare(
+                "SELECT id, display_name, phone_numbers FROM contacts WHERE natural_key IS NULL OR natural_key = ''"
+            )?;
+            let rows: Vec<(i64, String, String)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1).unwrap_or_default(), r.get(2).unwrap_or_default())))?
+                .collect::<SqlResult<Vec<_>>>()?;
+            for (id, name, phones) in rows {
+                let key = crate::backup::natural_key::contact_natural_key(&name, &phones);
+                conn.execute("UPDATE contacts SET natural_key=?1 WHERE id=?2", params![key, id])?;
+            }
+
+            let mut stmt = conn.prepare(
+                "SELECT id, address, date, date_sent, msg_type, body FROM messages WHERE natural_key IS NULL OR natural_key = ''"
+            )?;
+            let rows: Vec<(i64, String, String, String, i32, String)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1).unwrap_or_default(), r.get(2).unwrap_or_default(), r.get(3).unwrap_or_default(), r.get(4).unwrap_or_default(), r.get(5).unwrap_or_default())))?
+                .collect::<SqlResult<Vec<_>>>()?;
+            for (id, address, date, date_sent, msg_type, body) in rows {
+                let key = crate::backup::natural_key::message_natural_key(&address, &date, &date_sent, msg_type, &body);
+                conn.execute("UPDATE messages SET natural_key=?1 WHERE id=?2", params![key, id])?;
+            }
+
+            let mut stmt = conn.prepare(
+                "SELECT id, number, date, duration, call_type FROM call_logs WHERE natural_key IS NULL OR natural_key = ''"
+            )?;
+            let rows: Vec<(i64, String, String, i64, i32)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1).unwrap_or_default(), r.get(2).unwrap_or_default(), r.get(3).unwrap_or_default(), r.get(4).unwrap_or_default())))?
+                .collect::<SqlResult<Vec<_>>>()?;
+            for (id, number, date, duration, call_type) in rows {
+                let key = crate::backup::natural_key::call_log_natural_key(&number, &date, duration, call_type);
+                conn.execute("UPDATE call_logs SET natural_key=?1 WHERE id=?2", params![key, id])?;
+            }
+            Ok(())
+        }
+
+        backfill_natural_keys(&conn)?;
         Ok(())
     }
 
@@ -406,16 +544,17 @@ impl Database {
     #[allow(clippy::too_many_arguments)]
     pub fn upsert_contact(&self, serial: &str, contact_id: &str, display_name: &str, phone_numbers: &str,
                           emails: &str, organization: &str, photo_uri: &str, raw_data: &str, hash: &str) -> DbResult<()> {
+        let natural_key = crate::backup::natural_key::contact_natural_key(display_name, phone_numbers);
         let conn = self.conn.lock();
         conn.execute(
-            "INSERT INTO contacts (device_serial, contact_id, display_name, phone_numbers, emails, organization, photo_uri, raw_data, hash, last_synced, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, datetime('now'), datetime('now'))
+            "INSERT INTO contacts (device_serial, contact_id, display_name, phone_numbers, emails, organization, photo_uri, raw_data, hash, natural_key, last_synced, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, datetime('now'), datetime('now'))
              ON CONFLICT(device_serial, contact_id) DO UPDATE SET
                display_name=excluded.display_name, phone_numbers=excluded.phone_numbers,
                emails=excluded.emails, organization=excluded.organization,
                photo_uri=excluded.photo_uri, raw_data=excluded.raw_data, hash=excluded.hash,
-               last_synced=datetime('now'), updated_at=datetime('now')",
-            params![serial, contact_id, display_name, phone_numbers, emails, organization, photo_uri, raw_data, hash],
+               natural_key=excluded.natural_key, last_synced=datetime('now'), updated_at=datetime('now')",
+            params![serial, contact_id, display_name, phone_numbers, emails, organization, photo_uri, raw_data, hash, natural_key],
         )?;
         Ok(())
     }
@@ -423,7 +562,7 @@ impl Database {
     pub fn get_contacts(&self, serial: &str) -> DbResult<Vec<ContactRecord>> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
-            "SELECT id, device_serial, contact_id, display_name, phone_numbers, emails, organization, photo_uri, raw_data, hash, last_synced, created_at, updated_at
+            "SELECT id, device_serial, contact_id, display_name, phone_numbers, emails, organization, photo_uri, raw_data, hash, last_synced, created_at, updated_at, natural_key
              FROM contacts WHERE device_serial = ?1 ORDER BY display_name"
         )?;
         let rows = stmt.query_map(params![serial], |row| {
@@ -433,6 +572,7 @@ impl Database {
                 organization: row.get(6)?, photo_uri: row.get(7)?, raw_data: row.get(8)?,
                 hash: row.get(9)?, last_synced: row.get::<_, String>(10).unwrap_or_default(),
                 created_at: row.get(11)?, updated_at: row.get(12)?,
+                natural_key: row.get::<_, String>(13).unwrap_or_default(),
             })
         })?.collect::<SqlResult<Vec<_>>>()?;
         Ok(rows)
@@ -459,17 +599,19 @@ impl Database {
     pub fn upsert_message(&self, serial: &str, message_id: &str, thread_id: &str, address: &str,
                           contact_name: &str, body: &str, date: &str, date_sent: &str,
                           msg_type: i32, read: i32, hash: &str) -> DbResult<()> {
+        let natural_key = crate::backup::natural_key::message_natural_key(address, date, date_sent, msg_type, body);
         let conn = self.conn.lock();
         conn.execute(
-            "INSERT INTO messages (device_serial, message_id, thread_id, address, contact_name, body, date, date_sent, msg_type, read, hash, last_synced)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11, datetime('now'))
+            "INSERT INTO messages (device_serial, message_id, thread_id, address, contact_name, body, date, date_sent, msg_type, read, hash, natural_key, last_synced)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12, datetime('now'))
              ON CONFLICT(device_serial, message_id) DO UPDATE SET
                thread_id=excluded.thread_id, address=excluded.address,
                contact_name=excluded.contact_name, body=excluded.body,
                date=excluded.date, date_sent=excluded.date_sent,
                msg_type=excluded.msg_type, read=excluded.read,
-               hash=excluded.hash, last_synced=datetime('now')",
-            params![serial, message_id, thread_id, address, contact_name, body, date, date_sent, msg_type, read, hash],
+               hash=excluded.hash, natural_key=excluded.natural_key,
+               last_synced=datetime('now')",
+            params![serial, message_id, thread_id, address, contact_name, body, date, date_sent, msg_type, read, hash, natural_key],
         )?;
         Ok(())
     }
@@ -477,10 +619,10 @@ impl Database {
     pub fn get_messages(&self, serial: &str, thread_id: Option<&str>) -> DbResult<Vec<MessageRecord>> {
         let conn = self.conn.lock();
         let (sql, p): (&str, Vec<Box<dyn rusqlite::types::ToSql>>) = if let Some(tid) = thread_id {
-            ("SELECT id, device_serial, message_id, thread_id, address, contact_name, body, date, date_sent, msg_type, read, hash, last_synced, created_at FROM messages WHERE device_serial = ?1 AND thread_id = ?2 ORDER BY date DESC",
+            ("SELECT id, device_serial, message_id, thread_id, address, contact_name, body, date, date_sent, msg_type, read, hash, last_synced, created_at, natural_key FROM messages WHERE device_serial = ?1 AND thread_id = ?2 ORDER BY date DESC",
              vec![Box::new(serial.to_string()), Box::new(tid.to_string())])
         } else {
-            ("SELECT id, device_serial, message_id, thread_id, address, contact_name, body, date, date_sent, msg_type, read, hash, last_synced, created_at FROM messages WHERE device_serial = ?1 ORDER BY date DESC",
+            ("SELECT id, device_serial, message_id, thread_id, address, contact_name, body, date, date_sent, msg_type, read, hash, last_synced, created_at, natural_key FROM messages WHERE device_serial = ?1 ORDER BY date DESC",
              vec![Box::new(serial.to_string())])
         };
         let mut stmt = conn.prepare(sql)?;
@@ -491,6 +633,7 @@ impl Database {
                 body: row.get(6)?, date: row.get(7)?, date_sent: row.get(8)?,
                 msg_type: row.get(9)?, read: row.get(10)?, hash: row.get(11)?,
                 last_synced: row.get::<_, String>(12).unwrap_or_default(), created_at: row.get(13)?,
+                natural_key: row.get::<_, String>(14).unwrap_or_default(),
             })
         })?.collect::<SqlResult<Vec<_>>>()?;
         Ok(rows)
@@ -532,16 +675,17 @@ impl Database {
     #[allow(clippy::too_many_arguments)]
     pub fn upsert_call_log(&self, serial: &str, call_id: &str, number: &str, contact_name: &str,
                            call_type: i32, date: &str, duration: i64, hash: &str) -> DbResult<()> {
+        let natural_key = crate::backup::natural_key::call_log_natural_key(number, date, duration, call_type);
         let conn = self.conn.lock();
         conn.execute(
-            "INSERT INTO call_logs (device_serial, call_id, number, contact_name, call_type, date, duration, hash, last_synced)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8, datetime('now'))
+            "INSERT INTO call_logs (device_serial, call_id, number, contact_name, call_type, date, duration, hash, natural_key, last_synced)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9, datetime('now'))
              ON CONFLICT(device_serial, call_id) DO UPDATE SET
                number=excluded.number, contact_name=excluded.contact_name,
                call_type=excluded.call_type, date=excluded.date,
                duration=excluded.duration, hash=excluded.hash,
-               last_synced=datetime('now')",
-            params![serial, call_id, number, contact_name, call_type, date, duration, hash],
+               natural_key=excluded.natural_key, last_synced=datetime('now')",
+            params![serial, call_id, number, contact_name, call_type, date, duration, hash, natural_key],
         )?;
         Ok(())
     }
@@ -549,7 +693,7 @@ impl Database {
     pub fn get_call_logs(&self, serial: &str) -> DbResult<Vec<CallLogRecord>> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
-            "SELECT id, device_serial, call_id, number, contact_name, call_type, date, duration, hash, last_synced, created_at
+            "SELECT id, device_serial, call_id, number, contact_name, call_type, date, duration, hash, last_synced, created_at, natural_key
              FROM call_logs WHERE device_serial = ?1 ORDER BY date DESC"
         )?;
         let rows = stmt.query_map(params![serial], |row| {
@@ -558,6 +702,7 @@ impl Database {
                 number: row.get(3)?, contact_name: row.get(4)?, call_type: row.get(5)?,
                 date: row.get(6)?, duration: row.get(7)?, hash: row.get(8)?,
                 last_synced: row.get::<_, String>(9).unwrap_or_default(), created_at: row.get(10)?,
+                natural_key: row.get::<_, String>(11).unwrap_or_default(),
             })
         })?.collect::<SqlResult<Vec<_>>>()?;
         Ok(rows)
@@ -878,6 +1023,7 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rusqlite::params;
     use tempfile::TempDir;
 
     fn setup_db() -> (TempDir, Database) {
@@ -1093,5 +1239,54 @@ mod tests {
         assert_eq!(db.get_contacts("DEV1").unwrap()[0].display_name, "Alice");
         assert_eq!(db.get_contacts("DEV2").unwrap().len(), 1);
         assert_eq!(db.get_contacts("DEV2").unwrap()[0].display_name, "Bob");
+    }
+
+    #[test]
+    fn test_natural_key_columns_and_backup_tables_exist() {
+        let (_tmp, db) = setup_db();
+        let conn = db.conn();
+        for table in ["contacts", "messages", "call_logs"] {
+            let mut stmt = conn
+                .prepare(&format!("PRAGMA table_info({})", table))
+                .unwrap();
+            let cols: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .unwrap()
+                .collect::<SqlResult<Vec<_>>>()
+                .unwrap();
+            assert!(cols.iter().any(|c| c == "natural_key"), "{} missing natural_key", table);
+        }
+        for table in [
+            "backup_checkpoints",
+            "backup_changesets",
+            "backup_snapshots",
+            "record_history",
+        ] {
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                    params![table],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1, "{} table missing", table);
+        }
+    }
+
+    #[test]
+    fn test_upsert_populates_natural_keys() {
+        let (_tmp, db) = setup_db();
+        db.upsert_contact("DEV1", "c1", "Alice", "[\"+86 138-0000-0000\"]", "[]", "", "", "{}", "h1")
+            .unwrap();
+        db.upsert_message("DEV1", "m1", "t1", "13800000000", "", "hi", "1000", "900", 1, 1, "h2")
+            .unwrap();
+        db.upsert_call_log("DEV1", "cl1", "13800000000", "", 1, "1000", 5, "h3").unwrap();
+
+        let c = db.get_contacts("DEV1").unwrap();
+        let m = db.get_messages("DEV1", None).unwrap();
+        let l = db.get_call_logs("DEV1").unwrap();
+        assert_eq!(c[0].natural_key, "+8613800000000");
+        assert_eq!(m[0].natural_key, format!("13800000000|1000|900|1|{}", crate::backup::natural_key::sha256_hex("hi")));
+        assert_eq!(l[0].natural_key, "13800000000|1000|5|1");
     }
 }
