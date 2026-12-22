@@ -11,6 +11,10 @@ target/
 # Tauri
 src-tauri/target/
 
+# Superpowers worktrees/scratch
+.worktrees/
+.superpowers/
+
 # Android
 android/.gradle/
 android/app/build/
