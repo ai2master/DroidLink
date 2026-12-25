@@ -8,4 +8,5 @@ pub mod payload;
 pub mod repo;
 pub mod storage;
 
+pub use engine::BackupEngine;
 pub use error::BackupError;

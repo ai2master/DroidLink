@@ -78,6 +78,7 @@ pub mod app_state {
 
     pub struct AppState {
         pub db: Arc<Database>,
+        pub backup_engine: Arc<backup::BackupEngine>,
         pub sync_engine: Arc<SyncEngine>,
         pub version_manager: Arc<VersionManager>,
         pub clipboard_bridge: Arc<ClipboardBridge>,
@@ -235,9 +236,12 @@ pub fn run() {
             }
             let version_manager = Arc::new(version_manager);
 
+            // 初始化备份引擎 / Initialize backup engine
+            let backup_engine = Arc::new(backup::BackupEngine::new(db.clone(), &data_path));
+
             // 初始化同步引擎 (纯 ADB, 无 TCP)
             // Initialize sync engine (pure ADB, no TCP)
-            let sync_engine = Arc::new(SyncEngine::new(db.clone()));
+            let sync_engine = Arc::new(SyncEngine::new(db.clone(), backup_engine.clone()));
 
             // 初始化剪贴板桥接 (纯 ADB, 无 TCP)
             // Initialize clipboard bridge (pure ADB, no TCP)
@@ -510,6 +514,7 @@ pub fn run() {
             // Store application state
             let state = app_state::AppState {
                 db,
+                backup_engine,
                 sync_engine,
                 version_manager,
                 clipboard_bridge,
