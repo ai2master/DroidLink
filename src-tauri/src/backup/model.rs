@@ -153,6 +153,60 @@ pub fn decode_changeset(bytes: &[u8]) -> Result<Vec<ChangeOp>, BackupError> {
     Ok(ops)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckpointRow {
+    pub id: String,
+    pub device_serial: String,
+    pub seq: i64,
+    pub path: String,
+    pub merkle_root: String,
+    pub counts: String,
+    pub trigger: String,
+    pub size_bytes: i64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChangesetRow {
+    pub id: String,
+    pub device_serial: String,
+    pub seq: i64,
+    pub parent_seq: i64,
+    pub path: String,
+    pub op_counts: String,
+    pub sha256: String,
+    pub chain_hash: String,
+    pub origin: String,
+    pub size_bytes: i64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SnapshotRow {
+    pub id: String,
+    pub device_serial: String,
+    pub checkpoint_id: String,
+    pub target_seq: i64,
+    pub chain_hash: String,
+    pub counts: String,
+    pub trigger: String,
+    pub pinned: bool,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecordHistoryRow {
+    pub device_serial: String,
+    pub data_type: String,
+    pub natural_key: String,
+    pub seq: i64,
+    pub op: String,
+    pub content_hash: String,
+    pub changeset_id: String,
+    pub record_offset: Option<i64>,
+    pub created_at: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
