@@ -580,23 +580,17 @@ impl BackupEngine {
         }
         let conn = self.db.conn();
         let mut referenced = std::collections::HashSet::new();
-        {
-            let mut stmt = conn.prepare(
-                "SELECT path FROM backup_changesets WHERE device_serial=?1",
-            )?;
-            let rows = stmt.query_map(rusqlite::params![serial], |r| r.get::<_, String>(0))?;
-            for row in rows {
-                referenced.insert(row?);
-            }
-        }
-        {
-            let mut stmt = conn.prepare(
-                "SELECT path FROM backup_checkpoints WHERE device_serial=?1",
-            )?;
-            let rows = stmt.query_map(rusqlite::params![serial], |r| r.get::<_, String>(0))?;
-            for row in rows {
-                referenced.insert(row?);
-            }
+        for table in ["backup_changesets", "backup_checkpoints"] {
+            let sql = format!("SELECT path FROM {} WHERE device_serial=?1", table);
+            let mut stmt = conn
+                .prepare(&sql)
+                .map_err(crate::db::DbError::from)?;
+            let rows = stmt
+                .query_map(rusqlite::params![serial], |r| r.get::<_, String>(0))
+                .map_err(crate::db::DbError::from)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(crate::db::DbError::from)?;
+            referenced.extend(rows);
         }
         drop(conn);
 
