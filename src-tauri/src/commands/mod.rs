@@ -215,6 +215,30 @@ pub async fn get_sync_config(state: State<'_, AppState>) -> Result<Value, String
 }
 
 #[tauri::command]
+pub async fn list_backup_snapshots(
+    serial: String,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    let snapshots = state
+        .backup_engine
+        .list_snapshots(&serial)
+        .map_err(|e| e.to_string())?;
+    serde_json::to_value(snapshots).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn verify_backup_snapshot(
+    snapshot_id: String,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    let report = state
+        .backup_engine
+        .verify_snapshot(&snapshot_id)
+        .map_err(|e| e.to_string())?;
+    serde_json::to_value(report).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub async fn set_sync_config(config: Value, state: State<'_, AppState>) -> Result<(), String> {
     let map = match config {
         Value::Object(map) => map,

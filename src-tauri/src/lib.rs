@@ -550,6 +550,8 @@ pub fn run() {
             commands::get_sync_status,
             commands::get_sync_config,
             commands::set_sync_config,
+            commands::list_backup_snapshots,
+            commands::verify_backup_snapshot,
             // 版本历史命令 / Version history commands
             commands::get_version_history,
             commands::get_version_detail,

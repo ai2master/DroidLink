@@ -509,14 +509,119 @@ impl BackupEngine {
         Ok(row)
     }
 
-    fn maybe_roll_checkpoint(&self, _serial: &str, _current_seq: i64) -> Result<(), BackupError> {
+    pub fn maybe_roll_checkpoint(&self, serial: &str, current_seq: i64) -> Result<(), BackupError> {
+        if current_seq <= 0 || !self.checkpoint_due(serial, current_seq)? {
+            return Ok(());
+        }
+        let dir = storage::backup_dir(&self.data_path, serial);
+        let free = fs2::available_space(&dir)?;
+        if free < MIN_FREE_BYTES {
+            warn!(
+                "Skipping rolling checkpoint for {}: free space {} below {}",
+                serial, free, MIN_FREE_BYTES
+            );
+            return Ok(());
+        }
+        let ops = self.checkpoint_ops_from_db(serial)?;
+        let checkpoint = self.write_checkpoint(serial, current_seq, &ops, "auto")?;
+        info!(
+            "Created rolling checkpoint {} seq={} for {}",
+            checkpoint.id, current_seq, serial
+        );
+        self.prune_rolling_checkpoints(serial)?;
         Ok(())
     }
 
-    fn cleanup_orphans(&self, _serial: &str) -> Result<usize, BackupError> {
-        Ok(0)
+    pub fn checkpoint_due(&self, serial: &str, current_seq: i64) -> Result<bool, BackupError> {
+        let latest = repo::latest_checkpoint(&self.db, serial)?;
+        let Some(latest) = latest else { return Ok(false) };
+        if current_seq - latest.seq >= ROLLING_CHECKPOINT_CHANGESETS {
+            return Ok(true);
+        }
+        let created = chrono::DateTime::parse_from_rfc3339(&latest.created_at)
+            .map_err(|e| BackupError::Integrity(e.to_string()))?;
+        let age = Utc::now().signed_duration_since(created.with_timezone(&Utc));
+        Ok(age.num_seconds() >= ROLLING_CHECKPOINT_MAX_AGE_SECS)
+    }
+
+    fn prune_rolling_checkpoints(&self, serial: &str) -> Result<(), BackupError> {
+        let checkpoints = repo::list_checkpoints(&self.db, serial)?;
+        let mut kept_rolling = 0usize;
+        let mut delete_rows = Vec::new();
+        for cp in checkpoints {
+            if cp.seq == 0 || cp.trigger == "pre_restore" {
+                continue;
+            }
+            if cp.trigger == "auto" && kept_rolling < KEEP_ROLLING_CHECKPOINTS {
+                kept_rolling += 1;
+                continue;
+            }
+            delete_rows.push(cp);
+        }
+        if delete_rows.is_empty() {
+            return Ok(());
+        }
+        self.db.transaction(|tx| {
+            for cp in &delete_rows {
+                repo::delete_checkpoint(tx, &cp.id)?;
+            }
+            Ok(())
+        })?;
+        for cp in delete_rows {
+            let _ = std::fs::remove_file(&cp.path);
+        }
+        Ok(())
+    }
+
+    pub fn cleanup_orphans(&self, serial: &str) -> Result<usize, BackupError> {
+        let dir = storage::backup_dir(&self.data_path, serial);
+        if !dir.exists() {
+            return Ok(0);
+        }
+        let conn = self.db.conn();
+        let mut referenced = std::collections::HashSet::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT path FROM backup_changesets WHERE device_serial=?1",
+            )?;
+            let rows = stmt.query_map(rusqlite::params![serial], |r| r.get::<_, String>(0))?;
+            for row in rows {
+                referenced.insert(row?);
+            }
+        }
+        {
+            let mut stmt = conn.prepare(
+                "SELECT path FROM backup_checkpoints WHERE device_serial=?1",
+            )?;
+            let rows = stmt.query_map(rusqlite::params![serial], |r| r.get::<_, String>(0))?;
+            for row in rows {
+                referenced.insert(row?);
+            }
+        }
+        drop(conn);
+
+        let mut removed = 0;
+        for entry in std::fs::read_dir(&dir)?.filter_map(|e| e.ok()) {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let path = entry.path();
+            let is_backup_file = name.starts_with("cs-") || name.starts_with("cp-");
+            let is_temp = name.contains(".tmp-");
+            if is_temp
+                || (is_backup_file
+                    && !referenced.contains(&path.to_string_lossy().to_string()))
+            {
+                std::fs::remove_file(&path)?;
+                removed += 1;
+            }
+        }
+        Ok(removed)
     }
 }
+
+const ROLLING_CHECKPOINT_CHANGESETS: i64 = 200;
+const ROLLING_CHECKPOINT_MAX_AGE_SECS: i64 = 24 * 60 * 60;
+const KEEP_ROLLING_CHECKPOINTS: usize = 3;
+const MIN_FREE_BYTES: u64 = 50 * 1024 * 1024;
 
 fn parse_counts(raw: &str) -> BTreeMap<String, i64> {
     serde_json::from_str(raw).unwrap_or_default()
@@ -670,5 +775,39 @@ mod tests {
         std::fs::write(&cs_path, crate::backup::storage::encode_blob(&raw).unwrap()).unwrap();
 
         assert!(engine.verify_snapshot(&r.snapshot_id).is_err());
+    }
+
+    #[test]
+    fn cleanup_removes_orphan_and_temp_files_but_keeps_referenced() {
+        let tmp = TempDir::new().unwrap();
+        let db = Arc::new(Database::new(tmp.path()).unwrap());
+        let engine = BackupEngine::new(db.clone(), tmp.path());
+        let r = engine
+            .commit_sync("DEV1", vec![contact_op("1", "Alice", ChangeKind::Add)], "sync")
+            .unwrap()
+            .unwrap();
+
+        let dir = crate::backup::storage::backup_dir(tmp.path(), "DEV1");
+        let orphan = dir.join("cs-000000999.jsonl.zst");
+        let temp = dir.join("junk.tmp-123");
+        std::fs::write(&orphan, b"orphan").unwrap();
+        std::fs::write(&temp, b"temp").unwrap();
+
+        let removed = engine.cleanup_orphans("DEV1").unwrap();
+        assert_eq!(removed, 2);
+        assert!(!orphan.exists());
+        assert!(!temp.exists());
+        assert!(crate::backup::storage::changeset_path(tmp.path(), "DEV1", 1).exists());
+        assert!(engine.get_snapshot(&r.snapshot_id).is_ok());
+    }
+
+    #[test]
+    fn rolling_checkpoint_policy_is_testable() {
+        let tmp = TempDir::new().unwrap();
+        let db = Arc::new(Database::new(tmp.path()).unwrap());
+        let engine = BackupEngine::new(db.clone(), tmp.path());
+        engine.ensure_initial_checkpoint("DEV1").unwrap();
+        assert!(!engine.checkpoint_due("DEV1", 199).unwrap());
+        assert!(engine.checkpoint_due("DEV1", 200).unwrap());
     }
 }
