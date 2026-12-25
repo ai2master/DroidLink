@@ -1,0 +1,200 @@
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::canonical::sha256_hex_bytes;
+use super::error::BackupError;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DataType {
+    Contacts,
+    Messages,
+    CallLogs,
+}
+
+impl DataType {
+    pub const ALL: [DataType; 3] = [DataType::Contacts, DataType::Messages, DataType::CallLogs];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DataType::Contacts => "contacts",
+            DataType::Messages => "messages",
+            DataType::CallLogs => "call_logs",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "contacts" => Some(DataType::Contacts),
+            "messages" => Some(DataType::Messages),
+            "call_logs" => Some(DataType::CallLogs),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChangeKind {
+    Add,
+    Upd,
+    Del,
+}
+
+impl ChangeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ChangeKind::Add => "add",
+            ChangeKind::Upd => "upd",
+            ChangeKind::Del => "del",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "add" => Some(ChangeKind::Add),
+            "upd" => Some(ChangeKind::Upd),
+            "del" => Some(ChangeKind::Del),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChangeOp {
+    pub data_type: DataType,
+    pub natural_key: String,
+    pub kind: ChangeKind,
+    pub hash: String,
+    pub record: Option<Value>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct WireLine {
+    t: String,
+    k: String,
+    op: String,
+    h: String,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    r: Option<Value>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EncodedChangeset {
+    pub bytes: Vec<u8>,
+    pub sha256: String,
+    pub op_counts: BTreeMap<String, usize>,
+    pub offsets: Vec<u64>,
+}
+
+pub fn encode_changeset(ops: &[ChangeOp]) -> Result<EncodedChangeset, BackupError> {
+    let mut bytes = Vec::new();
+    let mut offsets = Vec::with_capacity(ops.len());
+    let mut op_counts = BTreeMap::new();
+
+    for op in ops {
+        if op.kind == ChangeKind::Del && op.record.is_some() {
+            return Err(BackupError::InvalidChangeset("del op must not contain r".into()));
+        }
+        if op.kind != ChangeKind::Del && op.record.is_none() {
+            return Err(BackupError::InvalidChangeset("add/upd op requires r".into()));
+        }
+        offsets.push(bytes.len() as u64);
+        let wire = WireLine {
+            t: op.data_type.as_str().to_string(),
+            k: op.natural_key.clone(),
+            op: op.kind.as_str().to_string(),
+            h: op.hash.clone(),
+            r: op.record.clone(),
+        };
+        serde_json::to_writer(&mut bytes, &wire)?;
+        bytes.push(b'\n');
+        *op_counts.entry(op.data_type.as_str().to_string()).or_insert(0) += 1;
+    }
+
+    let sha256 = sha256_hex_bytes(&bytes);
+    Ok(EncodedChangeset { bytes, sha256, op_counts, offsets })
+}
+
+pub fn decode_changeset(bytes: &[u8]) -> Result<Vec<ChangeOp>, BackupError> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|e| BackupError::InvalidChangeset(e.to_string()))?;
+    let mut ops = Vec::new();
+    for (line_no, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let wire: WireLine = serde_json::from_str(line)
+            .map_err(|e| BackupError::InvalidChangeset(format!("line {}: {}", line_no + 1, e)))?;
+        let data_type = DataType::parse(&wire.t)
+            .ok_or_else(|| BackupError::InvalidChangeset(format!("unknown type {}", wire.t)))?;
+        let kind = ChangeKind::parse(&wire.op)
+            .ok_or_else(|| BackupError::InvalidChangeset(format!("unknown op {}", wire.op)))?;
+        if kind == ChangeKind::Del && wire.r.is_some() {
+            return Err(BackupError::InvalidChangeset("del op has r".into()));
+        }
+        ops.push(ChangeOp {
+            data_type,
+            natural_key: wire.k,
+            kind,
+            hash: wire.h,
+            record: wire.r,
+        });
+    }
+    Ok(ops)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn changeset_jsonl_roundtrip_and_offsets() {
+        let ops = vec![
+            ChangeOp {
+                data_type: DataType::Contacts,
+                natural_key: "123".into(),
+                kind: ChangeKind::Add,
+                hash: "h1".into(),
+                record: Some(json!({"deviceId": "1", "displayName": "Alice"})),
+            },
+            ChangeOp {
+                data_type: DataType::Messages,
+                natural_key: "k2".into(),
+                kind: ChangeKind::Del,
+                hash: "h2".into(),
+                record: None,
+            },
+        ];
+        let encoded = encode_changeset(&ops).unwrap();
+        assert_eq!(encoded.op_counts.get("contacts"), Some(&1));
+        assert_eq!(encoded.op_counts.get("messages"), Some(&1));
+        assert_eq!(encoded.sha256.len(), 64);
+        assert_eq!(encoded.offsets.len(), 2);
+
+        let decoded = decode_changeset(&encoded.bytes).unwrap();
+        assert_eq!(decoded, ops);
+        let first_line = std::str::from_utf8(&encoded.bytes[encoded.offsets[0] as usize..])
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap();
+        assert!(first_line.starts_with(r#"{"t":"contacts""#));
+        assert!(first_line.contains(r#""op":"add""#));
+    }
+
+    #[test]
+    fn del_with_record_is_rejected() {
+        let ops = vec![ChangeOp {
+            data_type: DataType::Contacts,
+            natural_key: "k".into(),
+            kind: ChangeKind::Del,
+            hash: "h".into(),
+            record: Some(json!({"x": 1})),
+        }];
+        assert!(encode_changeset(&ops).is_err());
+    }
+}
