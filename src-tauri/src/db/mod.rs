@@ -13,6 +13,8 @@ pub enum DbError {
     Io(#[from] std::io::Error),
     #[error("Not found: {0}")]
     NotFound(String),
+    #[error("Invalid data: {0}")]
+    InvalidData(String),
 }
 
 pub type DbResult<T> = std::result::Result<T, DbError>;
