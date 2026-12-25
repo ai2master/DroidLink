@@ -6,13 +6,14 @@ use super::model::{ChangesetRow, CheckpointRow, RecordHistoryRow, SnapshotRow};
 
 pub fn last_changeset(db: &Database, serial: &str) -> DbResult<Option<ChangesetRow>> {
     let conn = db.conn();
-    conn.query_row(
-        "SELECT id, device_serial, seq, parent_seq, path, op_counts, sha256, chain_hash, origin, size_bytes, created_at
-         FROM backup_changesets WHERE device_serial=?1 ORDER BY seq DESC LIMIT 1",
-        params![serial],
-        map_changeset,
-    )
-    .optional()
+    Ok(conn
+        .query_row(
+            "SELECT id, device_serial, seq, parent_seq, path, op_counts, sha256, chain_hash, origin, size_bytes, created_at
+             FROM backup_changesets WHERE device_serial=?1 ORDER BY seq DESC LIMIT 1",
+            params![serial],
+            map_changeset,
+        )
+        .optional()?)
 }
 
 pub fn get_changeset_by_seq(
@@ -20,13 +21,14 @@ pub fn get_changeset_by_seq(
     serial: &str,
     seq: i64,
 ) -> DbResult<Option<ChangesetRow>> {
-    conn.query_row(
-        "SELECT id, device_serial, seq, parent_seq, path, op_counts, sha256, chain_hash, origin, size_bytes, created_at
-         FROM backup_changesets WHERE device_serial=?1 AND seq=?2",
-        params![serial, seq],
-        map_changeset,
-    )
-    .optional()
+    Ok(conn
+        .query_row(
+            "SELECT id, device_serial, seq, parent_seq, path, op_counts, sha256, chain_hash, origin, size_bytes, created_at
+             FROM backup_changesets WHERE device_serial=?1 AND seq=?2",
+            params![serial, seq],
+            map_changeset,
+        )
+        .optional()?)
 }
 
 pub fn list_changesets_between(
@@ -98,24 +100,26 @@ fn map_checkpoint(row: &rusqlite::Row<'_>) -> rusqlite::Result<CheckpointRow> {
 
 pub fn initial_checkpoint(db: &Database, serial: &str) -> DbResult<Option<CheckpointRow>> {
     let conn = db.conn();
-    conn.query_row(
-        "SELECT id, device_serial, seq, path, merkle_root, counts, trigger, size_bytes, created_at
-         FROM backup_checkpoints WHERE device_serial=?1 AND seq=0 LIMIT 1",
-        params![serial],
-        map_checkpoint,
-    )
-    .optional()
+    Ok(conn
+        .query_row(
+            "SELECT id, device_serial, seq, path, merkle_root, counts, trigger, size_bytes, created_at
+             FROM backup_checkpoints WHERE device_serial=?1 AND seq=0 LIMIT 1",
+            params![serial],
+            map_checkpoint,
+        )
+        .optional()?)
 }
 
 pub fn latest_checkpoint(db: &Database, serial: &str) -> DbResult<Option<CheckpointRow>> {
     let conn = db.conn();
-    conn.query_row(
-        "SELECT id, device_serial, seq, path, merkle_root, counts, trigger, size_bytes, created_at
-         FROM backup_checkpoints WHERE device_serial=?1 ORDER BY seq DESC LIMIT 1",
-        params![serial],
-        map_checkpoint,
-    )
-    .optional()
+    Ok(conn
+        .query_row(
+            "SELECT id, device_serial, seq, path, merkle_root, counts, trigger, size_bytes, created_at
+             FROM backup_checkpoints WHERE device_serial=?1 ORDER BY seq DESC LIMIT 1",
+            params![serial],
+            map_checkpoint,
+        )
+        .optional()?)
 }
 
 pub fn list_checkpoints(db: &Database, serial: &str) -> DbResult<Vec<CheckpointRow>> {
@@ -196,13 +200,14 @@ pub fn list_snapshots(db: &Database, serial: &str) -> DbResult<Vec<SnapshotRow>>
 
 pub fn get_snapshot(db: &Database, snapshot_id: &str) -> DbResult<Option<SnapshotRow>> {
     let conn = db.conn();
-    conn.query_row(
-        "SELECT id, device_serial, checkpoint_id, target_seq, chain_hash, counts, trigger, pinned, created_at
-         FROM backup_snapshots WHERE id=?1",
-        params![snapshot_id],
-        map_snapshot,
-    )
-    .optional()
+    Ok(conn
+        .query_row(
+            "SELECT id, device_serial, checkpoint_id, target_seq, chain_hash, counts, trigger, pinned, created_at
+             FROM backup_snapshots WHERE id=?1",
+            params![snapshot_id],
+            map_snapshot,
+        )
+        .optional()?)
 }
 
 pub fn insert_history_batch(conn: &Connection, rows: &[RecordHistoryRow]) -> DbResult<()> {
