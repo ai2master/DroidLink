@@ -93,6 +93,7 @@ struct ContactWithHash {
     organization: Option<String>,
     #[serde(default)]
     photo_uri: Option<String>,
+    #[allow(dead_code)]
     hash: String,
 }
 
@@ -108,6 +109,7 @@ struct MessageWithHash {
     #[serde(rename = "type")]
     type_: i32,
     read: bool,
+    #[allow(dead_code)]
     hash: String,
 }
 
@@ -122,6 +124,7 @@ struct CallLogWithHash {
     type_: i32,
     date: i64,
     duration: i64,
+    #[allow(dead_code)]
     hash: String,
 }
 
@@ -538,6 +541,7 @@ impl SyncEngine {
                     if row.contact_id != fetched.id
                         || record_hash(&payload::contact_payload_from_record(row)) != hash
                     {
+                        matched_keys.insert(row.natural_key.clone());
                         ChangeKind::Upd
                     } else {
                         matched_keys.insert(key.clone());
@@ -624,6 +628,7 @@ impl SyncEngine {
                     if row.message_id != msg.id
                         || record_hash(&payload::message_payload_from_record(row)) != hash
                     {
+                        matched_keys.insert(row.natural_key.clone());
                         ChangeKind::Upd
                     } else {
                         matched_keys.insert(key.clone());
@@ -706,6 +711,7 @@ impl SyncEngine {
                     if row.call_id != log.id
                         || record_hash(&payload::call_log_payload_from_record(row)) != hash
                     {
+                        matched_keys.insert(row.natural_key.clone());
                         ChangeKind::Upd
                     } else {
                         matched_keys.insert(key.clone());
