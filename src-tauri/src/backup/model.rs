@@ -33,6 +33,10 @@ impl DataType {
             _ => None,
         }
     }
+
+    pub fn all() -> [DataType; 3] {
+        Self::ALL
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,14 +75,14 @@ pub struct ChangeOp {
     pub record: Option<Value>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct WireLine {
-    t: String,
-    k: String,
-    op: String,
-    h: String,
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChangeLine {
+    pub t: String,
+    pub k: String,
+    pub op: String,
+    pub h: String,
     #[serde(skip_serializing_if = "Option::is_none", default)]
-    r: Option<Value>,
+    pub r: Option<Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -102,7 +106,7 @@ pub fn encode_changeset(ops: &[ChangeOp]) -> Result<EncodedChangeset, BackupErro
             return Err(BackupError::InvalidChangeset("add/upd op requires r".into()));
         }
         offsets.push(bytes.len() as u64);
-        let wire = WireLine {
+        let wire = ChangeLine {
             t: op.data_type.as_str().to_string(),
             k: op.natural_key.clone(),
             op: op.kind.as_str().to_string(),
@@ -126,7 +130,7 @@ pub fn decode_changeset(bytes: &[u8]) -> Result<Vec<ChangeOp>, BackupError> {
         if line.trim().is_empty() {
             continue;
         }
-        let wire: WireLine = serde_json::from_str(line)
+        let wire: ChangeLine = serde_json::from_str(line)
             .map_err(|e| BackupError::InvalidChangeset(format!("line {}: {}", line_no + 1, e)))?;
         let data_type = DataType::parse(&wire.t)
             .ok_or_else(|| BackupError::InvalidChangeset(format!("unknown type {}", wire.t)))?;
@@ -134,6 +138,9 @@ pub fn decode_changeset(bytes: &[u8]) -> Result<Vec<ChangeOp>, BackupError> {
             .ok_or_else(|| BackupError::InvalidChangeset(format!("unknown op {}", wire.op)))?;
         if kind == ChangeKind::Del && wire.r.is_some() {
             return Err(BackupError::InvalidChangeset("del op has r".into()));
+        }
+        if kind != ChangeKind::Del && wire.r.is_none() {
+            return Err(BackupError::InvalidChangeset("add/upd op requires r".into()));
         }
         ops.push(ChangeOp {
             data_type,
@@ -184,6 +191,17 @@ mod tests {
             .unwrap();
         assert!(first_line.starts_with(r#"{"t":"contacts""#));
         assert!(first_line.contains(r#""op":"add""#));
+    }
+
+    #[test]
+    fn decode_rejects_add_without_record() {
+        let line = br#"{"t":"contacts","k":"k","op":"add","h":"h"}"#;
+        assert!(decode_changeset(line).is_err());
+    }
+
+    #[test]
+    fn data_type_all_lists_all_variants() {
+        assert_eq!(DataType::all(), DataType::ALL);
     }
 
     #[test]
