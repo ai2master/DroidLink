@@ -9,11 +9,11 @@ use uuid::Uuid;
 use crate::db::Database;
 
 use super::apply::apply_change_op;
-use super::canonical::blake3_hex;
+use super::canonical::{blake3_hex, sha256_hex_bytes};
 use super::error::BackupError;
 use super::model::{
-    encode_changeset, ChangeKind, ChangeOp, ChangesetRow, CheckpointRow, DataType,
-    RecordHistoryRow, SnapshotRow,
+    decode_changeset, encode_changeset, ChangeKind, ChangeOp, ChangesetRow, CheckpointRow,
+    DataType, RecordHistoryRow, SnapshotRow,
 };
 use super::{payload, repo, storage};
 
@@ -27,6 +27,16 @@ pub struct CommitResult {
     pub seq: i64,
     pub changeset_id: String,
     pub snapshot_id: String,
+    pub chain_hash: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifyReport {
+    pub snapshot_id: String,
+    pub target_seq: i64,
+    pub ok: bool,
+    pub record_count: u64,
     pub chain_hash: String,
 }
 
@@ -174,6 +184,238 @@ impl BackupEngine {
     pub fn get_snapshot(&self, snapshot_id: &str) -> Result<SnapshotRow, BackupError> {
         repo::get_snapshot(&self.db, snapshot_id)?
             .ok_or_else(|| BackupError::NotFound(format!("snapshot {}", snapshot_id)))
+    }
+
+    pub fn replay_to_seq(
+        &self,
+        serial: &str,
+        target_seq: i64,
+    ) -> Result<Vec<ChangeOp>, BackupError> {
+        if target_seq == 0 {
+            let initial = repo::initial_checkpoint(&self.db, serial)?
+                .ok_or_else(|| BackupError::NotFound(format!("initial checkpoint for {}", serial)))?;
+            return self.verify_checkpoint(&initial);
+        }
+
+        let checkpoints = repo::list_checkpoints(&self.db, serial)?;
+        let checkpoint = checkpoints
+            .into_iter()
+            .find(|c| c.seq <= target_seq)
+            .ok_or_else(|| {
+                BackupError::NotFound(format!(
+                    "no checkpoint <= {} for {}",
+                    target_seq, serial
+                ))
+            })?;
+        let checkpoint_ops = self.verify_checkpoint(&checkpoint)?;
+
+        let mut state: BTreeMap<(String, String), ChangeOp> = BTreeMap::new();
+        for op in checkpoint_ops {
+            let key = (op.data_type.as_str().to_string(), op.natural_key.clone());
+            state.insert(
+                key,
+                ChangeOp {
+                    kind: ChangeKind::Add,
+                    ..op
+                },
+            );
+        }
+
+        let changesets = {
+            let conn = self.db.conn();
+            repo::list_changesets_between(&conn, serial, checkpoint.seq, target_seq)?
+        };
+        for row in &changesets {
+            let ops = self.read_verified_changeset(row)?;
+            for op in ops {
+                let key = (op.data_type.as_str().to_string(), op.natural_key.clone());
+                match op.kind {
+                    ChangeKind::Add | ChangeKind::Upd => {
+                        state.insert(key, op);
+                    }
+                    ChangeKind::Del => {
+                        state.remove(&key);
+                    }
+                }
+            }
+        }
+
+        let mut ops: Vec<ChangeOp> = state
+            .into_values()
+            .map(|op| ChangeOp {
+                kind: ChangeKind::Add,
+                ..op
+            })
+            .collect();
+        ops.sort_by(|a, b| {
+            (a.data_type.as_str(), &a.natural_key).cmp(&(b.data_type.as_str(), &b.natural_key))
+        });
+        Ok(ops)
+    }
+
+    pub fn materialize_snapshot(&self, snapshot_id: &str) -> Result<Vec<ChangeOp>, BackupError> {
+        let snap = self.get_snapshot(snapshot_id)?;
+        self.replay_to_seq(&snap.device_serial, snap.target_seq)
+    }
+
+    pub fn verify_snapshot(&self, snapshot_id: &str) -> Result<VerifyReport, BackupError> {
+        let snap = self.get_snapshot(snapshot_id)?;
+        let initial = repo::initial_checkpoint(&self.db, &snap.device_serial)?.ok_or_else(|| {
+            BackupError::Integrity(format!(
+                "missing initial checkpoint for {}",
+                snap.device_serial
+            ))
+        })?;
+        self.verify_checkpoint(&initial)?;
+
+        let mut prev_chain = initial.merkle_root.clone();
+        let changesets = {
+            let conn = self.db.conn();
+            repo::list_changesets_between(&conn, &snap.device_serial, 0, snap.target_seq)?
+        };
+        for row in &changesets {
+            self.read_verified_changeset(row)?;
+            let expected_chain =
+                blake3_hex(format!("{}{}", prev_chain, row.sha256).as_bytes());
+            if row.chain_hash != expected_chain {
+                return Err(BackupError::Integrity(format!(
+                    "changeset {} chain hash mismatch",
+                    row.id
+                )));
+            }
+            prev_chain = expected_chain;
+        }
+        if prev_chain != snap.chain_hash {
+            return Err(BackupError::Integrity(format!(
+                "snapshot {} chain hash mismatch",
+                snap.id
+            )));
+        }
+
+        let checkpoints = repo::list_checkpoints(&self.db, &snap.device_serial)?;
+        let nearest = checkpoints
+            .into_iter()
+            .find(|c| c.seq <= snap.target_seq)
+            .ok_or_else(|| {
+                BackupError::Integrity(format!(
+                    "no checkpoint <= {} for {}",
+                    snap.target_seq, snap.device_serial
+                ))
+            })?;
+        self.verify_checkpoint(&nearest)?;
+
+        let ops = self.materialize_snapshot(&snap.id)?;
+        Ok(VerifyReport {
+            snapshot_id: snap.id,
+            target_seq: snap.target_seq,
+            ok: true,
+            record_count: ops.len() as u64,
+            chain_hash: snap.chain_hash,
+        })
+    }
+
+    fn read_checkpoint(&self, checkpoint: &CheckpointRow) -> Result<Vec<ChangeOp>, BackupError> {
+        let blob = std::fs::read(&checkpoint.path)?;
+        let raw = storage::decode_blob(&blob)?;
+        let value: serde_json::Value = serde_json::from_slice(&raw)?;
+        let records = value
+            .get("records")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| BackupError::Integrity("checkpoint missing records".into()))?;
+        let mut ops = Vec::with_capacity(records.len());
+        for rec in records {
+            let dt = DataType::parse(rec.get("t").and_then(|v| v.as_str()).unwrap_or(""))
+                .ok_or_else(|| BackupError::Integrity("invalid checkpoint type".into()))?;
+            let key = rec
+                .get("k")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| BackupError::Integrity("checkpoint missing k".into()))?
+                .to_string();
+            let hash = rec
+                .get("h")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| BackupError::Integrity("checkpoint missing h".into()))?
+                .to_string();
+            let record = rec.get("r").cloned();
+            ops.push(ChangeOp {
+                data_type: dt,
+                natural_key: key,
+                kind: ChangeKind::Add,
+                hash,
+                record,
+            });
+        }
+        Ok(ops)
+    }
+
+    fn verify_checkpoint(&self, checkpoint: &CheckpointRow) -> Result<Vec<ChangeOp>, BackupError> {
+        let ops = self.read_checkpoint(checkpoint)?;
+        for op in &ops {
+            if let Some(record) = &op.record {
+                let expected = super::canonical::record_hash(record);
+                if expected != op.hash {
+                    return Err(BackupError::Integrity(format!(
+                        "checkpoint {} record hash mismatch for {} {}",
+                        checkpoint.id,
+                        op.data_type.as_str(),
+                        op.natural_key
+                    )));
+                }
+            }
+        }
+        let root = merkle_root(&ops);
+        if root != checkpoint.merkle_root {
+            return Err(BackupError::Integrity(format!(
+                "checkpoint {} merkle root mismatch",
+                checkpoint.id
+            )));
+        }
+        Ok(ops)
+    }
+
+    fn read_verified_changeset(
+        &self,
+        row: &ChangesetRow,
+    ) -> Result<Vec<ChangeOp>, BackupError> {
+        let blob = std::fs::read(&row.path)?;
+        let raw = storage::decode_blob(&blob)?;
+        let actual = sha256_hex_bytes(&raw);
+        if actual != row.sha256 {
+            return Err(BackupError::Integrity(format!(
+                "changeset {} sha256 mismatch",
+                row.id
+            )));
+        }
+        let ops = decode_changeset(&raw)?;
+        for op in &ops {
+            if op.kind == ChangeKind::Del {
+                if op.record.is_some() {
+                    return Err(BackupError::Integrity(format!(
+                        "changeset {} del op has record",
+                        row.id
+                    )));
+                }
+                continue;
+            }
+            let record = op.record.as_ref().ok_or_else(|| {
+                BackupError::Integrity(format!(
+                    "changeset {} missing record for {} {}",
+                    row.id,
+                    op.data_type.as_str(),
+                    op.natural_key
+                ))
+            })?;
+            let expected = super::canonical::record_hash(record);
+            if expected != op.hash {
+                return Err(BackupError::Integrity(format!(
+                    "changeset {} record hash mismatch for {} {}",
+                    row.id,
+                    op.data_type.as_str(),
+                    op.natural_key
+                )));
+            }
+        }
+        Ok(ops)
     }
 
     fn snapshot_counts_for_seq(
@@ -384,5 +626,49 @@ mod tests {
         let engine = BackupEngine::new(db.clone(), tmp.path());
         assert!(engine.commit_sync("DEV1", vec![], "sync").unwrap().is_none());
         assert!(engine.list_snapshots("DEV1").unwrap().is_empty());
+    }
+
+    #[test]
+    fn replay_materializes_every_snapshot_and_verify_succeeds() {
+        let tmp = TempDir::new().unwrap();
+        let db = Arc::new(Database::new(tmp.path()).unwrap());
+        let engine = BackupEngine::new(db.clone(), tmp.path());
+
+        let r1 = engine.commit_sync("DEV1", vec![contact_op("1", "Alice", ChangeKind::Add)], "sync").unwrap().unwrap();
+        let r2 = engine.commit_sync("DEV1", vec![contact_op("2", "Alice B", ChangeKind::Upd)], "sync").unwrap().unwrap();
+        let r3 = engine.commit_sync("DEV1", vec![contact_op("2", "Alice B", ChangeKind::Del)], "sync").unwrap().unwrap();
+
+        let s1 = engine.materialize_snapshot(&r1.snapshot_id).unwrap();
+        assert_eq!(s1.len(), 1);
+        assert_eq!(s1[0].record.as_ref().unwrap()["displayName"], "Alice");
+
+        let s2 = engine.materialize_snapshot(&r2.snapshot_id).unwrap();
+        assert_eq!(s2.len(), 1);
+        assert_eq!(s2[0].record.as_ref().unwrap()["displayName"], "Alice B");
+
+        let s3 = engine.materialize_snapshot(&r3.snapshot_id).unwrap();
+        assert!(s3.is_empty());
+
+        for id in [&r1.snapshot_id, &r2.snapshot_id, &r3.snapshot_id] {
+            let report = engine.verify_snapshot(id).unwrap();
+            assert!(report.ok);
+        }
+    }
+
+    #[test]
+    fn verify_detects_tampered_record_body() {
+        let tmp = TempDir::new().unwrap();
+        let db = Arc::new(Database::new(tmp.path()).unwrap());
+        let engine = BackupEngine::new(db.clone(), tmp.path());
+        let r = engine.commit_sync("DEV1", vec![contact_op("1", "Alice", ChangeKind::Add)], "sync").unwrap().unwrap();
+
+        let cs_path = crate::backup::storage::changeset_path(tmp.path(), "DEV1", 1);
+        let blob = std::fs::read(&cs_path).unwrap();
+        let mut raw = crate::backup::storage::decode_blob(&blob).unwrap();
+        let text = String::from_utf8(raw.clone()).unwrap().replace("Alice", "Mallory");
+        raw = text.into_bytes();
+        std::fs::write(&cs_path, crate::backup::storage::encode_blob(&raw).unwrap()).unwrap();
+
+        assert!(engine.verify_snapshot(&r.snapshot_id).is_err());
     }
 }
