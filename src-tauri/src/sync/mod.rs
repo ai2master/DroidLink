@@ -385,39 +385,14 @@ impl SyncEngine {
             return Ok(());
         }
 
-        let mut all_ops = Vec::new();
-        let mut per_type_counts: HashMap<crate::backup::model::DataType, u64> = HashMap::new();
-
-        for dt in &enabled {
-            self.send_event(SyncEvent::Started {
-                serial: serial.to_string(),
-                data_type: dt.as_str().to_string(),
-            });
-            let _ = self.db.update_sync_state(serial, dt.as_str(), "syncing", 0, None);
-            let ops = match dt {
-                crate::backup::model::DataType::Contacts => {
-                    let contacts = self.fetch_contacts(serial, has_companion)?;
-                    Self::build_contacts_ops(&self.db, serial, &contacts)?
-                }
-                crate::backup::model::DataType::Messages => {
-                    let messages = self.fetch_messages(serial, has_companion)?;
-                    Self::build_messages_ops(&self.db, serial, &messages)?
-                }
-                crate::backup::model::DataType::CallLogs => {
-                    let logs = self.fetch_call_logs(serial, has_companion)?;
-                    Self::build_call_logs_ops(&self.db, serial, &logs)?
+        let (all_ops, per_type_counts) =
+            match self.collect_sync_ops(serial, &enabled, has_companion) {
+                Ok(collected) => collected,
+                Err(e) => {
+                    self.mark_cycle_error(serial, &enabled, &e.to_string());
+                    return Err(e);
                 }
             };
-            let count = ops.len() as u64;
-            self.send_event(SyncEvent::Progress {
-                serial: serial.to_string(),
-                data_type: dt.as_str().to_string(),
-                current: count,
-                total: count,
-            });
-            per_type_counts.insert(*dt, count);
-            all_ops.extend(ops);
-        }
 
         match self.backup.commit_sync(serial, all_ops, "sync") {
             Ok(_) => {
@@ -436,18 +411,114 @@ impl SyncEngine {
             }
             Err(e) => {
                 let msg = e.to_string();
-                for dt in &enabled {
-                    let _ = self
-                        .db
-                        .update_sync_state(serial, dt.as_str(), "error", 0, Some(&msg));
-                    self.send_event(SyncEvent::Error {
-                        serial: serial.to_string(),
-                        data_type: dt.as_str().to_string(),
-                        message: msg.clone(),
-                    });
-                }
+                self.mark_cycle_error(serial, &enabled, &msg);
                 Err(SyncError::Database(msg))
             }
+        }
+    }
+
+    fn collect_sync_ops(
+        &self,
+        serial: &str,
+        enabled: &[crate::backup::model::DataType],
+        has_companion: bool,
+    ) -> Result<(
+        Vec<crate::backup::model::ChangeOp>,
+        HashMap<crate::backup::model::DataType, u64>,
+    )> {
+        let mut all_ops = Vec::new();
+        let mut per_type_counts = HashMap::new();
+
+        for dt in enabled {
+            self.send_event(SyncEvent::Started {
+                serial: serial.to_string(),
+                data_type: dt.as_str().to_string(),
+            });
+            let _ = self.db.update_sync_state(serial, dt.as_str(), "syncing", 0, None);
+            let ops = match dt {
+                crate::backup::model::DataType::Contacts => {
+                    let contacts = self.fetch_contacts(serial, has_companion)?;
+                    self.ensure_fetched_snapshot_has_rows(serial, *dt, contacts.len())?;
+                    Self::build_contacts_ops(&self.db, serial, &contacts)?
+                }
+                crate::backup::model::DataType::Messages => {
+                    let messages = self.fetch_messages(serial, has_companion)?;
+                    self.ensure_fetched_snapshot_has_rows(serial, *dt, messages.len())?;
+                    Self::build_messages_ops(&self.db, serial, &messages)?
+                }
+                crate::backup::model::DataType::CallLogs => {
+                    let logs = self.fetch_call_logs(serial, has_companion)?;
+                    self.ensure_fetched_snapshot_has_rows(serial, *dt, logs.len())?;
+                    Self::build_call_logs_ops(&self.db, serial, &logs)?
+                }
+            };
+            let count = ops.len() as u64;
+            self.send_event(SyncEvent::Progress {
+                serial: serial.to_string(),
+                data_type: dt.as_str().to_string(),
+                current: count,
+                total: count,
+            });
+            per_type_counts.insert(*dt, count);
+            all_ops.extend(ops);
+        }
+
+        Ok((all_ops, per_type_counts))
+    }
+
+    fn ensure_fetched_snapshot_has_rows(
+        &self,
+        serial: &str,
+        data_type: crate::backup::model::DataType,
+        fetched: usize,
+    ) -> Result<()> {
+        if fetched > 0 {
+            return Ok(());
+        }
+        let (existing, message) = match data_type {
+            crate::backup::model::DataType::Contacts => (
+                self.db
+                    .get_contacts(serial)
+                    .map_err(|e| SyncError::Database(e.to_string()))?
+                    .len(),
+                "contacts query returned no rows; local contacts were preserved",
+            ),
+            crate::backup::model::DataType::Messages => (
+                self.db
+                    .get_messages(serial, None)
+                    .map_err(|e| SyncError::Database(e.to_string()))?
+                    .len(),
+                "messages query returned no rows; local messages were preserved",
+            ),
+            crate::backup::model::DataType::CallLogs => (
+                self.db
+                    .get_call_logs(serial)
+                    .map_err(|e| SyncError::Database(e.to_string()))?
+                    .len(),
+                "call log query returned no rows; local call logs were preserved",
+            ),
+        };
+        if existing > 0 {
+            return Err(SyncError::IncompleteSnapshot(message.to_string()));
+        }
+        Ok(())
+    }
+
+    fn mark_cycle_error(
+        &self,
+        serial: &str,
+        enabled: &[crate::backup::model::DataType],
+        message: &str,
+    ) {
+        for dt in enabled {
+            let _ = self
+                .db
+                .update_sync_state(serial, dt.as_str(), "error", 0, Some(message));
+            self.send_event(SyncEvent::Error {
+                serial: serial.to_string(),
+                data_type: dt.as_str().to_string(),
+                message: message.to_string(),
+            });
         }
     }
 
