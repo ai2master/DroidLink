@@ -186,9 +186,6 @@ impl Database {
         &self.data_path
     }
 
-    // Intentional crate-internal interface for upcoming backup engine tasks;
-    // not yet called outside tests in this stage.
-    #[allow(dead_code)]
     pub(crate) fn conn(&self) -> parking_lot::MutexGuard<'_, Connection> {
         self.conn.lock()
     }

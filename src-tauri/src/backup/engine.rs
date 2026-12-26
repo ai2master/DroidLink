@@ -82,10 +82,12 @@ impl BackupEngine {
         let created_at = Utc::now().to_rfc3339();
         let op_counts_json = serde_json::to_string(&encoded.op_counts)?;
 
-        let baseline_counts = parent
-            .as_ref()
-            .and_then(|p| self.snapshot_counts_for_seq(serial, p.seq).ok().flatten())
-            .unwrap_or_else(|| parse_counts(&initial.counts));
+        let baseline_counts = match parent.as_ref() {
+            Some(p) => self
+                .snapshot_counts_for_seq(serial, p.seq)?
+                .unwrap_or_else(|| parse_counts(&initial.counts)),
+            None => parse_counts(&initial.counts),
+        };
         let snapshot_counts = adjust_counts(baseline_counts, &ops);
         let snapshot_counts_json = serde_json::to_string(&snapshot_counts)?;
 
@@ -336,13 +338,22 @@ impl BackupEngine {
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| BackupError::Integrity("checkpoint missing h".into()))?
                 .to_string();
-            let record = rec.get("r").cloned();
+            let record = match rec.get("r") {
+                Some(value) if !value.is_null() => value.clone(),
+                _ => {
+                    return Err(BackupError::Integrity(format!(
+                        "checkpoint missing record for {} {}",
+                        dt.as_str(),
+                        key
+                    )))
+                }
+            };
             ops.push(ChangeOp {
                 data_type: dt,
                 natural_key: key,
                 kind: ChangeKind::Add,
                 hash,
-                record,
+                record: Some(record),
             });
         }
         Ok(ops)
@@ -351,16 +362,22 @@ impl BackupEngine {
     fn verify_checkpoint(&self, checkpoint: &CheckpointRow) -> Result<Vec<ChangeOp>, BackupError> {
         let ops = self.read_checkpoint(checkpoint)?;
         for op in &ops {
-            if let Some(record) = &op.record {
-                let expected = super::canonical::record_hash(record);
-                if expected != op.hash {
-                    return Err(BackupError::Integrity(format!(
-                        "checkpoint {} record hash mismatch for {} {}",
-                        checkpoint.id,
-                        op.data_type.as_str(),
-                        op.natural_key
-                    )));
-                }
+            let record = op.record.as_ref().ok_or_else(|| {
+                BackupError::Integrity(format!(
+                    "checkpoint {} missing record for {} {}",
+                    checkpoint.id,
+                    op.data_type.as_str(),
+                    op.natural_key
+                ))
+            })?;
+            let expected = super::canonical::record_hash(record);
+            if expected != op.hash {
+                return Err(BackupError::Integrity(format!(
+                    "checkpoint {} record hash mismatch for {} {}",
+                    checkpoint.id,
+                    op.data_type.as_str(),
+                    op.natural_key
+                )));
             }
         }
         let root = merkle_root(&ops);
@@ -423,10 +440,7 @@ impl BackupEngine {
         serial: &str,
         seq: i64,
     ) -> Result<Option<BTreeMap<String, i64>>, BackupError> {
-        let snapshots = repo::list_snapshots(&self.db, serial)?;
-        Ok(snapshots
-            .into_iter()
-            .find(|s| s.target_seq == seq)
+        Ok(repo::get_snapshot_by_seq(&self.db, serial, seq)?
             .map(|s| parse_counts(&s.counts)))
     }
 
@@ -803,5 +817,122 @@ mod tests {
         engine.ensure_initial_checkpoint("DEV1").unwrap();
         assert!(!engine.checkpoint_due("DEV1", 199).unwrap());
         assert!(engine.checkpoint_due("DEV1", 200).unwrap());
+    }
+
+    fn engine_with_seeded_snapshot(tmp: &TempDir) -> (Arc<Database>, BackupEngine, CommitResult) {
+        let db = Arc::new(Database::new(tmp.path()).unwrap());
+        db.upsert_contact("DEV1", "1", "Alice", "[]", "[]", "", "", "{}", "h1")
+            .unwrap();
+        let engine = BackupEngine::new(db.clone(), tmp.path());
+        let r = engine
+            .commit_sync(
+                "DEV1",
+                vec![contact_op("2", "Bob", ChangeKind::Add)],
+                "sync",
+            )
+            .unwrap()
+            .unwrap();
+        (db, engine, r)
+    }
+
+    fn rewrite_checkpoint(path: &std::path::Path, edit: impl FnOnce(&mut serde_json::Value)) {
+        let blob = std::fs::read(path).unwrap();
+        let raw = crate::backup::storage::decode_blob(&blob).unwrap();
+        let mut value: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        edit(&mut value);
+        let new_raw = serde_json::to_vec(&value).unwrap();
+        let new_blob = crate::backup::storage::encode_blob(&new_raw).unwrap();
+        std::fs::write(path, new_blob).unwrap();
+    }
+
+    #[test]
+    fn verify_rejects_checkpoint_record_missing_or_null() {
+        for mode in ["missing", "null"] {
+            let tmp = TempDir::new().unwrap();
+            let (db, engine, r) = engine_with_seeded_snapshot(&tmp);
+            let cp = crate::backup::repo::initial_checkpoint(&db, "DEV1")
+                .unwrap()
+                .unwrap();
+            rewrite_checkpoint(std::path::Path::new(&cp.path), |value| {
+                let rec = value["records"]
+                    .as_array_mut()
+                    .unwrap()
+                    .first_mut()
+                    .unwrap();
+                if mode == "missing" {
+                    let _ = rec.as_object_mut().unwrap().remove("r");
+                } else {
+                    rec["r"] = json!(null);
+                }
+            });
+            let err = engine.verify_snapshot(&r.snapshot_id).unwrap_err();
+            assert!(
+                err.to_string().contains("checkpoint missing record"),
+                "mode {}: {}",
+                mode,
+                err
+            );
+        }
+    }
+
+    #[test]
+    fn verify_rejects_checkpoint_merkle_mismatch() {
+        let tmp = TempDir::new().unwrap();
+        let (db, engine, r) = engine_with_seeded_snapshot(&tmp);
+        db.transaction(|tx| {
+            let _ = tx.execute(
+                "UPDATE backup_checkpoints SET merkle_root=?1 WHERE device_serial=?2 AND seq=0",
+                rusqlite::params!["tampered", "DEV1"],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let err = engine.verify_snapshot(&r.snapshot_id).unwrap_err();
+        assert!(
+            err.to_string().contains("merkle root mismatch"),
+            "{}",
+            err
+        );
+    }
+
+    #[test]
+    fn verify_rejects_changeset_chain_hash_mismatch() {
+        let tmp = TempDir::new().unwrap();
+        let (db, engine, r) = engine_with_seeded_snapshot(&tmp);
+        db.transaction(|tx| {
+            let _ = tx.execute(
+                "UPDATE backup_changesets SET chain_hash=?1 WHERE device_serial=?2 AND seq=1",
+                rusqlite::params!["tampered", "DEV1"],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let err = engine.verify_snapshot(&r.snapshot_id).unwrap_err();
+        assert!(
+            err.to_string().contains("chain hash mismatch"),
+            "{}",
+            err
+        );
+    }
+
+    #[test]
+    fn verify_rejects_snapshot_chain_hash_mismatch() {
+        let tmp = TempDir::new().unwrap();
+        let (db, engine, r) = engine_with_seeded_snapshot(&tmp);
+        db.transaction(|tx| {
+            let _ = tx.execute(
+                "UPDATE backup_snapshots SET chain_hash=?1 WHERE id=?2",
+                rusqlite::params!["tampered", &r.snapshot_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let err = engine.verify_snapshot(&r.snapshot_id).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("snapshot") && msg.contains("chain hash mismatch"),
+            "{}",
+            msg
+        );
     }
 }

@@ -210,6 +210,22 @@ pub fn get_snapshot(db: &Database, snapshot_id: &str) -> DbResult<Option<Snapsho
         .optional()?)
 }
 
+pub fn get_snapshot_by_seq(
+    db: &Database,
+    serial: &str,
+    target_seq: i64,
+) -> DbResult<Option<SnapshotRow>> {
+    let conn = db.conn();
+    Ok(conn
+        .query_row(
+            "SELECT id, device_serial, checkpoint_id, target_seq, chain_hash, counts, trigger, pinned, created_at
+             FROM backup_snapshots WHERE device_serial=?1 AND target_seq=?2 LIMIT 1",
+            params![serial, target_seq],
+            map_snapshot,
+        )
+        .optional()?)
+}
+
 pub fn insert_history_batch(conn: &Connection, rows: &[RecordHistoryRow]) -> DbResult<()> {
     for row in rows {
         conn.execute(

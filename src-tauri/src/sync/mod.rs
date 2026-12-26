@@ -606,14 +606,19 @@ impl SyncEngine {
             let prior = existing_by_id
                 .get(&fetched.id)
                 .or_else(|| existing_by_key.get(&key));
+            let mut rekey_old = None;
             let kind = match prior {
                 None => ChangeKind::Add,
                 Some(row) => {
-                    if row.contact_id != fetched.id
-                        || record_hash(&payload::contact_payload_from_record(row)) != hash
-                    {
+                    let prior_hash = record_hash(&payload::contact_payload_from_record(row));
+                    if row.contact_id != fetched.id || prior_hash != hash {
                         matched_keys.insert(row.natural_key.clone());
-                        ChangeKind::Upd
+                        if row.natural_key != key {
+                            rekey_old = Some((row.natural_key.clone(), prior_hash));
+                            ChangeKind::Add
+                        } else {
+                            ChangeKind::Upd
+                        }
                     } else {
                         matched_keys.insert(key.clone());
                         continue;
@@ -628,6 +633,15 @@ impl SyncEngine {
                 hash,
                 record: Some(record),
             });
+            if let Some((old_key, old_hash)) = rekey_old {
+                ops.push(ChangeOp {
+                    data_type: DataType::Contacts,
+                    natural_key: old_key,
+                    kind: ChangeKind::Del,
+                    hash: old_hash,
+                    record: None,
+                });
+            }
         }
 
         let deleted: Vec<&ContactRecord> = existing
@@ -693,14 +707,19 @@ impl SyncEngine {
             let prior = existing_by_id
                 .get(&msg.id)
                 .or_else(|| existing_by_key.get(&key));
+            let mut rekey_old = None;
             let kind = match prior {
                 None => ChangeKind::Add,
                 Some(row) => {
-                    if row.message_id != msg.id
-                        || record_hash(&payload::message_payload_from_record(row)) != hash
-                    {
+                    let prior_hash = record_hash(&payload::message_payload_from_record(row));
+                    if row.message_id != msg.id || prior_hash != hash {
                         matched_keys.insert(row.natural_key.clone());
-                        ChangeKind::Upd
+                        if row.natural_key != key {
+                            rekey_old = Some((row.natural_key.clone(), prior_hash));
+                            ChangeKind::Add
+                        } else {
+                            ChangeKind::Upd
+                        }
                     } else {
                         matched_keys.insert(key.clone());
                         continue;
@@ -715,6 +734,15 @@ impl SyncEngine {
                 hash,
                 record: Some(record),
             });
+            if let Some((old_key, old_hash)) = rekey_old {
+                ops.push(ChangeOp {
+                    data_type: DataType::Messages,
+                    natural_key: old_key,
+                    kind: ChangeKind::Del,
+                    hash: old_hash,
+                    record: None,
+                });
+            }
         }
 
         let deleted: Vec<&MessageRecord> = existing
@@ -776,14 +804,19 @@ impl SyncEngine {
             let prior = existing_by_id
                 .get(&log.id)
                 .or_else(|| existing_by_key.get(&key));
+            let mut rekey_old = None;
             let kind = match prior {
                 None => ChangeKind::Add,
                 Some(row) => {
-                    if row.call_id != log.id
-                        || record_hash(&payload::call_log_payload_from_record(row)) != hash
-                    {
+                    let prior_hash = record_hash(&payload::call_log_payload_from_record(row));
+                    if row.call_id != log.id || prior_hash != hash {
                         matched_keys.insert(row.natural_key.clone());
-                        ChangeKind::Upd
+                        if row.natural_key != key {
+                            rekey_old = Some((row.natural_key.clone(), prior_hash));
+                            ChangeKind::Add
+                        } else {
+                            ChangeKind::Upd
+                        }
                     } else {
                         matched_keys.insert(key.clone());
                         continue;
@@ -798,6 +831,15 @@ impl SyncEngine {
                 hash,
                 record: Some(record),
             });
+            if let Some((old_key, old_hash)) = rekey_old {
+                ops.push(ChangeOp {
+                    data_type: DataType::CallLogs,
+                    natural_key: old_key,
+                    kind: ChangeKind::Del,
+                    hash: old_hash,
+                    record: None,
+                });
+            }
         }
 
         let deleted: Vec<&CallLogRecord> = existing
@@ -1288,8 +1330,16 @@ mod tests {
         let mut updated = msg.clone();
         updated.body = "changed".into();
         let ops = SyncEngine::build_messages_ops(&db, "DEV1", &[updated]).unwrap();
-        assert_eq!(ops.len(), 1);
-        assert_eq!(ops[0].kind, crate::backup::model::ChangeKind::Upd);
+        assert_eq!(ops.len(), 2);
+        assert_eq!(ops[0].kind, crate::backup::model::ChangeKind::Add);
+        assert_eq!(ops[1].kind, crate::backup::model::ChangeKind::Del);
+        db.transaction(|tx| {
+            for op in &ops {
+                crate::backup::apply::apply_change_op(tx, "DEV1", op)?;
+            }
+            Ok(())
+        })
+        .unwrap();
 
         let ops = SyncEngine::build_messages_ops(&db, "DEV1", &[]).unwrap();
         assert_eq!(ops.len(), 1);
@@ -1323,11 +1373,216 @@ mod tests {
         let mut updated = log.clone();
         updated.duration = 9;
         let ops = SyncEngine::build_call_logs_ops(&db, "DEV1", &[updated]).unwrap();
-        assert_eq!(ops.len(), 1);
-        assert_eq!(ops[0].kind, crate::backup::model::ChangeKind::Upd);
+        assert_eq!(ops.len(), 2);
+        assert_eq!(ops[0].kind, crate::backup::model::ChangeKind::Add);
+        assert_eq!(ops[1].kind, crate::backup::model::ChangeKind::Del);
+        db.transaction(|tx| {
+            for op in &ops {
+                crate::backup::apply::apply_change_op(tx, "DEV1", op)?;
+            }
+            Ok(())
+        })
+        .unwrap();
 
         let ops = SyncEngine::build_call_logs_ops(&db, "DEV1", &[]).unwrap();
         assert_eq!(ops.len(), 1);
         assert_eq!(ops[0].kind, crate::backup::model::ChangeKind::Del);
+    }
+
+    #[test]
+    fn contact_rekey_replays_to_live_db_and_history() {
+        use crate::backup::model::ChangeKind;
+        use crate::backup::payload;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = std::sync::Arc::new(crate::db::Database::new(tmp.path()).unwrap());
+        let backup = std::sync::Arc::new(crate::backup::engine::BackupEngine::new(
+            db.clone(),
+            tmp.path(),
+        ));
+        let fetched = vec![ContactWithHash {
+            id: "10".into(),
+            display_name: "Alice".into(),
+            phone_numbers: vec!["+86 138-0000-0000".into()],
+            emails: vec![],
+            organization: None,
+            photo_uri: None,
+            hash: "ignored".into(),
+        }];
+        let ops = SyncEngine::build_contacts_ops(&db, "DEV1", &fetched).unwrap();
+        let r1 = backup.commit_sync("DEV1", ops, "sync").unwrap().unwrap();
+
+        let renamed = vec![ContactWithHash {
+            display_name: "Alice Renamed".into(),
+            ..fetched[0].clone()
+        }];
+        let old_key = crate::backup::natural_key::contact_natural_key(
+            &fetched[0].display_name,
+            &serde_json::to_string(&fetched[0].phone_numbers).unwrap(),
+        );
+        let new_key = crate::backup::natural_key::contact_natural_key(
+            &renamed[0].display_name,
+            &serde_json::to_string(&renamed[0].phone_numbers).unwrap(),
+        );
+        assert_ne!(old_key, new_key);
+        let ops = SyncEngine::build_contacts_ops(&db, "DEV1", &renamed).unwrap();
+        assert_eq!(ops.len(), 2);
+        assert!(ops
+            .iter()
+            .any(|op| op.natural_key == old_key && op.kind == ChangeKind::Del));
+        let r2 = backup.commit_sync("DEV1", ops, "sync").unwrap().unwrap();
+
+        let live = db.get_contacts("DEV1").unwrap();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].natural_key, new_key);
+        let materialized = backup.materialize_snapshot(&r2.snapshot_id).unwrap();
+        assert_eq!(materialized.len(), 1);
+        assert_eq!(materialized[0].natural_key, new_key);
+        let expected = payload::contact_payload_from_record(&live[0]);
+        assert_eq!(materialized[0].record.as_ref(), Some(&expected));
+        let snap = backup.get_snapshot(&r2.snapshot_id).unwrap();
+        let counts: std::collections::BTreeMap<String, i64> =
+            serde_json::from_str(&snap.counts).unwrap();
+        assert_eq!(counts.get("contacts"), Some(&1));
+        let old_history =
+            crate::backup::repo::list_history(&db, "DEV1", "contacts", &old_key).unwrap();
+        assert_eq!(old_history.last().unwrap().seq, r2.seq);
+        assert_eq!(old_history.last().unwrap().op, "del");
+        assert!(backup.verify_snapshot(&r2.snapshot_id).unwrap().ok);
+        let first = backup.materialize_snapshot(&r1.snapshot_id).unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].natural_key, old_key);
+    }
+
+    #[test]
+    fn message_rekey_replays_to_live_db_and_history() {
+        use crate::backup::model::ChangeKind;
+        use crate::backup::payload;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = std::sync::Arc::new(crate::db::Database::new(tmp.path()).unwrap());
+        let backup = std::sync::Arc::new(crate::backup::engine::BackupEngine::new(
+            db.clone(),
+            tmp.path(),
+        ));
+        let msg = MessageWithHash {
+            id: "20".into(),
+            thread_id: "t1".into(),
+            address: "13800000000".into(),
+            body: "hello".into(),
+            date: 1000,
+            date_sent: 900,
+            type_: 1,
+            read: true,
+            hash: "ignored".into(),
+        };
+        let old_key = crate::backup::natural_key::message_natural_key(
+            &msg.address,
+            &msg.date.to_string(),
+            &msg.date_sent.to_string(),
+            msg.type_,
+            &msg.body,
+        );
+        let ops = SyncEngine::build_messages_ops(&db, "DEV1", &[msg.clone()]).unwrap();
+        backup.commit_sync("DEV1", ops, "sync").unwrap().unwrap();
+
+        let mut updated = msg.clone();
+        updated.body = "changed".into();
+        let new_key = crate::backup::natural_key::message_natural_key(
+            &updated.address,
+            &updated.date.to_string(),
+            &updated.date_sent.to_string(),
+            updated.type_,
+            &updated.body,
+        );
+        assert_ne!(old_key, new_key);
+        let ops = SyncEngine::build_messages_ops(&db, "DEV1", &[updated]).unwrap();
+        assert_eq!(ops.len(), 2);
+        assert!(ops
+            .iter()
+            .any(|op| op.natural_key == old_key && op.kind == ChangeKind::Del));
+        let r2 = backup.commit_sync("DEV1", ops, "sync").unwrap().unwrap();
+
+        let live = db.get_messages("DEV1", None).unwrap();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].natural_key, new_key);
+        let materialized = backup.materialize_snapshot(&r2.snapshot_id).unwrap();
+        assert_eq!(materialized.len(), 1);
+        assert_eq!(materialized[0].natural_key, new_key);
+        let expected = payload::message_payload_from_record(&live[0]);
+        assert_eq!(materialized[0].record.as_ref(), Some(&expected));
+        let snap = backup.get_snapshot(&r2.snapshot_id).unwrap();
+        let counts: std::collections::BTreeMap<String, i64> =
+            serde_json::from_str(&snap.counts).unwrap();
+        assert_eq!(counts.get("messages"), Some(&1));
+        let old_history =
+            crate::backup::repo::list_history(&db, "DEV1", "messages", &old_key).unwrap();
+        assert_eq!(old_history.last().unwrap().seq, r2.seq);
+        assert_eq!(old_history.last().unwrap().op, "del");
+        assert!(backup.verify_snapshot(&r2.snapshot_id).unwrap().ok);
+    }
+
+    #[test]
+    fn call_log_rekey_replays_to_live_db_and_history() {
+        use crate::backup::model::ChangeKind;
+        use crate::backup::payload;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = std::sync::Arc::new(crate::db::Database::new(tmp.path()).unwrap());
+        let backup = std::sync::Arc::new(crate::backup::engine::BackupEngine::new(
+            db.clone(),
+            tmp.path(),
+        ));
+        let log = CallLogWithHash {
+            id: "30".into(),
+            number: "13800000000".into(),
+            cached_name: Some("Alice".into()),
+            type_: 1,
+            date: 1000,
+            duration: 5,
+            hash: "ignored".into(),
+        };
+        let old_key = crate::backup::natural_key::call_log_natural_key(
+            &log.number,
+            &log.date.to_string(),
+            log.duration,
+            log.type_,
+        );
+        let ops = SyncEngine::build_call_logs_ops(&db, "DEV1", &[log.clone()]).unwrap();
+        backup.commit_sync("DEV1", ops, "sync").unwrap().unwrap();
+
+        let mut updated = log.clone();
+        updated.duration = 9;
+        let new_key = crate::backup::natural_key::call_log_natural_key(
+            &updated.number,
+            &updated.date.to_string(),
+            updated.duration,
+            updated.type_,
+        );
+        assert_ne!(old_key, new_key);
+        let ops = SyncEngine::build_call_logs_ops(&db, "DEV1", &[updated]).unwrap();
+        assert_eq!(ops.len(), 2);
+        assert!(ops
+            .iter()
+            .any(|op| op.natural_key == old_key && op.kind == ChangeKind::Del));
+        let r2 = backup.commit_sync("DEV1", ops, "sync").unwrap().unwrap();
+
+        let live = db.get_call_logs("DEV1").unwrap();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].natural_key, new_key);
+        let materialized = backup.materialize_snapshot(&r2.snapshot_id).unwrap();
+        assert_eq!(materialized.len(), 1);
+        assert_eq!(materialized[0].natural_key, new_key);
+        let expected = payload::call_log_payload_from_record(&live[0]);
+        assert_eq!(materialized[0].record.as_ref(), Some(&expected));
+        let snap = backup.get_snapshot(&r2.snapshot_id).unwrap();
+        let counts: std::collections::BTreeMap<String, i64> =
+            serde_json::from_str(&snap.counts).unwrap();
+        assert_eq!(counts.get("call_logs"), Some(&1));
+        let old_history =
+            crate::backup::repo::list_history(&db, "DEV1", "call_logs", &old_key).unwrap();
+        assert_eq!(old_history.last().unwrap().seq, r2.seq);
+        assert_eq!(old_history.last().unwrap().op, "del");
+        assert!(backup.verify_snapshot(&r2.snapshot_id).unwrap().ok);
     }
 }
