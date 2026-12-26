@@ -1412,8 +1412,8 @@ mod tests {
         let ops = SyncEngine::build_contacts_ops(&db, "DEV1", &fetched).unwrap();
         let r1 = backup.commit_sync("DEV1", ops, "sync").unwrap().unwrap();
 
-        let renamed = vec![ContactWithHash {
-            display_name: "Alice Renamed".into(),
+        let rekeyed = vec![ContactWithHash {
+            phone_numbers: vec!["+86 139-0000-0000".into()],
             ..fetched[0].clone()
         }];
         let old_key = crate::backup::natural_key::contact_natural_key(
@@ -1421,11 +1421,11 @@ mod tests {
             &serde_json::to_string(&fetched[0].phone_numbers).unwrap(),
         );
         let new_key = crate::backup::natural_key::contact_natural_key(
-            &renamed[0].display_name,
-            &serde_json::to_string(&renamed[0].phone_numbers).unwrap(),
+            &rekeyed[0].display_name,
+            &serde_json::to_string(&rekeyed[0].phone_numbers).unwrap(),
         );
         assert_ne!(old_key, new_key);
-        let ops = SyncEngine::build_contacts_ops(&db, "DEV1", &renamed).unwrap();
+        let ops = SyncEngine::build_contacts_ops(&db, "DEV1", &rekeyed).unwrap();
         assert_eq!(ops.len(), 2);
         assert!(ops
             .iter()
