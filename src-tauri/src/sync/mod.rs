@@ -75,6 +75,7 @@ struct SyncHandle {
 
 pub struct SyncEngine {
     db: Arc<Database>,
+    backup: Arc<crate::backup::engine::BackupEngine>,
     active_syncs: Arc<Mutex<HashMap<String, SyncHandle>>>,
     sync_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     event_tx: Arc<Mutex<Option<Sender<SyncEvent>>>>,
@@ -92,6 +93,7 @@ struct ContactWithHash {
     organization: Option<String>,
     #[serde(default)]
     photo_uri: Option<String>,
+    #[allow(dead_code)]
     hash: String,
 }
 
@@ -107,6 +109,7 @@ struct MessageWithHash {
     #[serde(rename = "type")]
     type_: i32,
     read: bool,
+    #[allow(dead_code)]
     hash: String,
 }
 
@@ -121,6 +124,7 @@ struct CallLogWithHash {
     type_: i32,
     date: i64,
     duration: i64,
+    #[allow(dead_code)]
     hash: String,
 }
 
@@ -147,9 +151,10 @@ impl SyncEngine {
         chrono::Utc::now().timestamp_millis()
     }
 
-    pub fn new(db: Arc<Database>) -> Self {
+    pub fn new(db: Arc<Database>, backup: Arc<crate::backup::engine::BackupEngine>) -> Self {
         Self {
             db,
+            backup,
             active_syncs: Arc::new(Mutex::new(HashMap::new())),
             sync_locks: Arc::new(Mutex::new(HashMap::new())),
             event_tx: Arc::new(Mutex::new(None)),
@@ -217,6 +222,7 @@ impl SyncEngine {
         let serial_owned = serial.to_string();
         let serial_for_insert = serial_owned.clone();
         let db = self.db.clone();
+        let backup = self.backup.clone();
         let event_tx = self.event_tx.clone();
         let sync_locks = self.sync_locks.clone();
 
@@ -233,6 +239,7 @@ impl SyncEngine {
 
             let engine = SyncEngine {
                 db: db.clone(),
+                backup: backup.clone(),
                 active_syncs: Arc::new(Mutex::new(HashMap::new())),
                 sync_locks: sync_locks.clone(),
                 event_tx: event_tx.clone(),
@@ -257,27 +264,14 @@ impl SyncEngine {
                         info!("Running periodic full sync for {}", serial);
                     }
                     let sync_started = Self::device_now_millis(&serial);
-                    let mut all_ok = true;
-
-                    for data_type in &["contacts", "messages", "call_logs"] {
-                        if !running_clone.load(Ordering::Relaxed) {
-                            break;
-                        }
-
-                        let result = match *data_type {
-                            "contacts" => engine.sync_contacts_blocking(&serial, has_companion),
-                            "messages" => engine.sync_messages_blocking(&serial, has_companion),
-                            "call_logs" => engine.sync_call_logs_blocking(&serial, has_companion),
-                            _ => continue,
-                        };
-
-                        if let Err(e) = result {
-                            all_ok = false;
-                            error!("Sync error for {} on {}: {}", data_type, serial, e);
-                        }
-                    }
-
-                    if all_ok {
+                    let result = engine.run_sync_cycle(
+                        &serial,
+                        &crate::backup::model::DataType::ALL,
+                        has_companion,
+                    );
+                    if let Err(e) = result {
+                        error!("Sync error on {}: {}", serial, e);
+                    } else {
                         engine.change_cursors.lock().insert(serial.clone(), sync_started);
                     }
                     if periodic_sync {
@@ -320,6 +314,7 @@ impl SyncEngine {
     pub fn trigger_sync(&self, serial: &str, data_type: Option<&str>) {
         let serial = serial.to_string();
         let db = self.db.clone();
+        let backup = self.backup.clone();
         let event_tx = self.event_tx.clone();
         let sync_locks = self.sync_locks.clone();
         let data_type = data_type.map(|s| s.to_string());
@@ -328,6 +323,7 @@ impl SyncEngine {
         std::thread::spawn(move || {
             let engine = SyncEngine {
                 db,
+                backup,
                 active_syncs: Arc::new(Mutex::new(HashMap::new())),
                 sync_locks,
                 event_tx,
@@ -335,13 +331,33 @@ impl SyncEngine {
             };
 
             match data_type.as_deref() {
-                Some("contacts") => { let _ = engine.sync_contacts_blocking(&serial, has_companion); }
-                Some("messages") => { let _ = engine.sync_messages_blocking(&serial, has_companion); }
-                Some("call_logs") => { let _ = engine.sync_call_logs_blocking(&serial, has_companion); }
+                Some("contacts") => {
+                    let _ = engine.run_sync_cycle(
+                        &serial,
+                        &[crate::backup::model::DataType::Contacts],
+                        has_companion,
+                    );
+                }
+                Some("messages") => {
+                    let _ = engine.run_sync_cycle(
+                        &serial,
+                        &[crate::backup::model::DataType::Messages],
+                        has_companion,
+                    );
+                }
+                Some("call_logs") => {
+                    let _ = engine.run_sync_cycle(
+                        &serial,
+                        &[crate::backup::model::DataType::CallLogs],
+                        has_companion,
+                    );
+                }
                 None => {
-                    let _ = engine.sync_contacts_blocking(&serial, has_companion);
-                    let _ = engine.sync_messages_blocking(&serial, has_companion);
-                    let _ = engine.sync_call_logs_blocking(&serial, has_companion);
+                    let _ = engine.run_sync_cycle(
+                        &serial,
+                        &crate::backup::model::DataType::ALL,
+                        has_companion,
+                    );
                 }
                 Some(unknown) => {
                     // 安全: 仅接受白名单中的 data_type / Security: only accept whitelisted data_type
@@ -351,350 +367,497 @@ impl SyncEngine {
         });
     }
 
-    fn sync_contacts_blocking(&self, serial: &str, has_companion: bool) -> Result<u64> {
-        if !self.data_type_enabled("contacts") {
-            info!("contacts sync disabled by settings for {}", serial);
-            return Ok(0);
-        }
-        let lock = self.sync_lock(serial, "contacts");
+    fn run_sync_cycle(
+        &self,
+        serial: &str,
+        types: &[crate::backup::model::DataType],
+        has_companion: bool,
+    ) -> Result<()> {
+        let lock = self.sync_lock(serial, "cycle");
         let _guard = lock.lock();
-        let _ = self.db.update_sync_state(serial, "contacts", "syncing", 0, None);
-        self.send_event(SyncEvent::Started {
-            serial: serial.to_string(),
-            data_type: "contacts".to_string(),
-        });
 
-        let result = self.sync_contacts_impl(serial, has_companion);
+        let enabled: Vec<_> = types
+            .iter()
+            .copied()
+            .filter(|t| self.data_type_enabled(t.as_str()))
+            .collect();
+        if enabled.is_empty() {
+            return Ok(());
+        }
 
-        match result {
-            Ok(count) => {
-                let _ = self.db.update_sync_state(serial, "contacts", "completed", count as i64, None);
-                self.send_event(SyncEvent::Completed {
-                    serial: serial.to_string(),
-                    data_type: "contacts".to_string(),
-                    items_synced: count,
-                });
-                Ok(count)
+        let (all_ops, per_type_counts) =
+            match self.collect_sync_ops(serial, &enabled, has_companion) {
+                Ok(collected) => collected,
+                Err(e) => {
+                    self.mark_cycle_error(serial, &enabled, &e.to_string());
+                    return Err(e);
+                }
+            };
+
+        match self.backup.commit_sync(serial, all_ops, "sync") {
+            Ok(_) => {
+                for dt in &enabled {
+                    let count = per_type_counts.get(dt).copied().unwrap_or(0);
+                    let _ = self
+                        .db
+                        .update_sync_state(serial, dt.as_str(), "completed", count as i64, None);
+                    self.send_event(SyncEvent::Completed {
+                        serial: serial.to_string(),
+                        data_type: dt.as_str().to_string(),
+                        items_synced: count,
+                    });
+                }
+                Ok(())
             }
             Err(e) => {
-                let _ = self.db.update_sync_state(serial, "contacts", "error", 0, Some(&e.to_string()));
-                self.send_event(SyncEvent::Error {
-                    serial: serial.to_string(),
-                    data_type: "contacts".to_string(),
-                    message: e.to_string(),
-                });
-                Err(e)
+                let msg = e.to_string();
+                self.mark_cycle_error(serial, &enabled, &msg);
+                Err(SyncError::Database(msg))
             }
         }
     }
 
-    fn sync_contacts_impl(&self, serial: &str, has_companion: bool) -> Result<u64> {
-        // Try companion dump (adb broadcast + adb pull), fall back to content provider
-        let contacts = if has_companion {
+    fn collect_sync_ops(
+        &self,
+        serial: &str,
+        enabled: &[crate::backup::model::DataType],
+        has_companion: bool,
+    ) -> Result<(
+        Vec<crate::backup::model::ChangeOp>,
+        HashMap<crate::backup::model::DataType, u64>,
+    )> {
+        let mut all_ops = Vec::new();
+        let mut per_type_counts = HashMap::new();
+
+        for dt in enabled {
+            self.send_event(SyncEvent::Started {
+                serial: serial.to_string(),
+                data_type: dt.as_str().to_string(),
+            });
+            let _ = self.db.update_sync_state(serial, dt.as_str(), "syncing", 0, None);
+            let ops = match dt {
+                crate::backup::model::DataType::Contacts => {
+                    let contacts = self.fetch_contacts(serial, has_companion)?;
+                    self.ensure_fetched_snapshot_has_rows(serial, *dt, contacts.len())?;
+                    Self::build_contacts_ops(&self.db, serial, &contacts)?
+                }
+                crate::backup::model::DataType::Messages => {
+                    let messages = self.fetch_messages(serial, has_companion)?;
+                    self.ensure_fetched_snapshot_has_rows(serial, *dt, messages.len())?;
+                    Self::build_messages_ops(&self.db, serial, &messages)?
+                }
+                crate::backup::model::DataType::CallLogs => {
+                    let logs = self.fetch_call_logs(serial, has_companion)?;
+                    self.ensure_fetched_snapshot_has_rows(serial, *dt, logs.len())?;
+                    Self::build_call_logs_ops(&self.db, serial, &logs)?
+                }
+            };
+            let count = ops.len() as u64;
+            self.send_event(SyncEvent::Progress {
+                serial: serial.to_string(),
+                data_type: dt.as_str().to_string(),
+                current: count,
+                total: count,
+            });
+            per_type_counts.insert(*dt, count);
+            all_ops.extend(ops);
+        }
+
+        Ok((all_ops, per_type_counts))
+    }
+
+    fn ensure_fetched_snapshot_has_rows(
+        &self,
+        serial: &str,
+        data_type: crate::backup::model::DataType,
+        fetched: usize,
+    ) -> Result<()> {
+        if fetched > 0 {
+            return Ok(());
+        }
+        let (existing, message) = match data_type {
+            crate::backup::model::DataType::Contacts => (
+                self.db
+                    .get_contacts(serial)
+                    .map_err(|e| SyncError::Database(e.to_string()))?
+                    .len(),
+                "contacts query returned no rows; local contacts were preserved",
+            ),
+            crate::backup::model::DataType::Messages => (
+                self.db
+                    .get_messages(serial, None)
+                    .map_err(|e| SyncError::Database(e.to_string()))?
+                    .len(),
+                "messages query returned no rows; local messages were preserved",
+            ),
+            crate::backup::model::DataType::CallLogs => (
+                self.db
+                    .get_call_logs(serial)
+                    .map_err(|e| SyncError::Database(e.to_string()))?
+                    .len(),
+                "call log query returned no rows; local call logs were preserved",
+            ),
+        };
+        if existing > 0 {
+            return Err(SyncError::IncompleteSnapshot(message.to_string()));
+        }
+        Ok(())
+    }
+
+    fn mark_cycle_error(
+        &self,
+        serial: &str,
+        enabled: &[crate::backup::model::DataType],
+        message: &str,
+    ) {
+        for dt in enabled {
+            let _ = self
+                .db
+                .update_sync_state(serial, dt.as_str(), "error", 0, Some(message));
+            self.send_event(SyncEvent::Error {
+                serial: serial.to_string(),
+                data_type: dt.as_str().to_string(),
+                message: message.to_string(),
+            });
+        }
+    }
+
+    fn fetch_contacts(&self, serial: &str, has_companion: bool) -> Result<Vec<ContactWithHash>> {
+        if has_companion {
             match Self::fetch_contacts_via_companion_adb(serial) {
-                Ok(contacts) => contacts,
+                Ok(items) => Ok(items),
                 Err(e) => {
                     debug!("Companion ADB dump failed ({}), falling back to content provider", e);
-                    Self::fetch_contacts_via_content(serial)?
+                    Self::fetch_contacts_via_content(serial)
                 }
             }
         } else {
-            Self::fetch_contacts_via_content(serial)?
-        };
+            Self::fetch_contacts_via_content(serial)
+        }
+    }
 
-        let total = contacts.len() as u64;
-        let mut synced = 0u64;
+    fn fetch_messages(&self, serial: &str, has_companion: bool) -> Result<Vec<MessageWithHash>> {
+        if has_companion {
+            match Self::fetch_messages_via_companion_adb(serial) {
+                Ok(items) => Ok(items),
+                Err(e) => {
+                    debug!("Companion ADB dump failed ({}), falling back to content provider", e);
+                    Self::fetch_messages_via_content(serial)
+                }
+            }
+        } else {
+            Self::fetch_messages_via_content(serial)
+        }
+    }
 
-        let existing_contacts = self.db.get_contacts(serial)
+    fn fetch_call_logs(&self, serial: &str, has_companion: bool) -> Result<Vec<CallLogWithHash>> {
+        if has_companion {
+            match Self::fetch_call_logs_via_companion_adb(serial) {
+                Ok(items) => Ok(items),
+                Err(e) => {
+                    debug!("Companion ADB dump failed ({}), falling back to content provider", e);
+                    Self::fetch_call_logs_via_content(serial)
+                }
+            }
+        } else {
+            Self::fetch_call_logs_via_content(serial)
+        }
+    }
+
+    fn build_contacts_ops(
+        db: &Database,
+        serial: &str,
+        contacts: &[ContactWithHash],
+    ) -> Result<Vec<crate::backup::model::ChangeOp>> {
+        use crate::backup::canonical::record_hash;
+        use crate::backup::model::{ChangeKind, ChangeOp, DataType};
+        use crate::backup::natural_key::contact_natural_key;
+        use crate::backup::payload;
+
+        let existing = db
+            .get_contacts(serial)
             .map_err(|e| SyncError::Database(e.to_string()))?;
-
-        let mut existing_map: HashMap<String, ContactRecord> = existing_contacts
-            .into_iter()
+        let existing_by_id: HashMap<String, ContactRecord> = existing
+            .iter()
+            .cloned()
             .map(|c| (c.contact_id.clone(), c))
             .collect();
+        let existing_by_key: HashMap<String, ContactRecord> = existing
+            .iter()
+            .cloned()
+            .map(|c| (c.natural_key.clone(), c))
+            .collect();
+        let mut matched_keys = std::collections::HashSet::new();
+        let mut ops = Vec::new();
 
-        if contacts.is_empty() && !existing_map.is_empty() {
-            return Err(SyncError::IncompleteSnapshot(
-                "contacts query returned no rows; local contacts were preserved".to_string(),
-            ));
-        }
-        let existing_count = existing_map.len();
-
-        for (idx, contact_with_hash) in contacts.iter().enumerate() {
-            let needs_update = if let Some(existing) = existing_map.get(&contact_with_hash.id) {
-                let existing_hash = Self::compute_contact_hash(existing);
-                existing_hash != contact_with_hash.hash
-            } else {
-                true
-            };
-
-            if needs_update {
-                let phone_json = serde_json::to_string(&contact_with_hash.phone_numbers)
-                    .unwrap_or_default();
-                let email_json = serde_json::to_string(&contact_with_hash.emails)
-                    .unwrap_or_default();
-
-                self.db.upsert_contact(
-                    serial,
-                    &contact_with_hash.id,
-                    &contact_with_hash.display_name,
-                    &phone_json,
-                    &email_json,
-                    contact_with_hash.organization.as_deref().unwrap_or(""),
-                    contact_with_hash.photo_uri.as_deref().unwrap_or(""),
-                    "{}",
-                    &contact_with_hash.hash,
-                ).map_err(|e| SyncError::Database(e.to_string()))?;
-                synced += 1;
-            }
-
-            existing_map.remove(&contact_with_hash.id);
-
-            if (idx + 1) % 10 == 0 || idx + 1 == contacts.len() {
-                self.send_event(SyncEvent::Progress {
-                    serial: serial.to_string(),
-                    data_type: "contacts".to_string(),
-                    current: (idx + 1) as u64,
-                    total,
-                });
-            }
-        }
-
-        Self::validate_deletion_count("contacts", existing_map.len(), existing_count)?;
-        for (contact_id, _) in existing_map {
-            self.db.delete_contact(serial, &contact_id)
-                .map_err(|e| SyncError::Database(e.to_string()))?;
-        }
-
-        info!("Synced {} contacts for device {}", synced, serial);
-        Ok(synced)
-    }
-
-    fn sync_messages_blocking(&self, serial: &str, has_companion: bool) -> Result<u64> {
-        if !self.data_type_enabled("messages") {
-            info!("messages sync disabled by settings for {}", serial);
-            return Ok(0);
-        }
-        let lock = self.sync_lock(serial, "messages");
-        let _guard = lock.lock();
-        let _ = self.db.update_sync_state(serial, "messages", "syncing", 0, None);
-        self.send_event(SyncEvent::Started {
-            serial: serial.to_string(),
-            data_type: "messages".to_string(),
-        });
-
-        let result = self.sync_messages_impl(serial, has_companion);
-
-        match result {
-            Ok(count) => {
-                let _ = self.db.update_sync_state(serial, "messages", "completed", count as i64, None);
-                self.send_event(SyncEvent::Completed {
-                    serial: serial.to_string(),
-                    data_type: "messages".to_string(),
-                    items_synced: count,
-                });
-                Ok(count)
-            }
-            Err(e) => {
-                let _ = self.db.update_sync_state(serial, "messages", "error", 0, Some(&e.to_string()));
-                self.send_event(SyncEvent::Error {
-                    serial: serial.to_string(),
-                    data_type: "messages".to_string(),
-                    message: e.to_string(),
-                });
-                Err(e)
-            }
-        }
-    }
-
-    fn sync_messages_impl(&self, serial: &str, has_companion: bool) -> Result<u64> {
-        let messages = if has_companion {
-            match Self::fetch_messages_via_companion_adb(serial) {
-                Ok(messages) => messages,
-                Err(e) => {
-                    debug!("Companion ADB dump failed ({}), falling back to content provider", e);
-                    Self::fetch_messages_via_content(serial)?
+        for fetched in contacts {
+            let phone_json = serde_json::to_string(&fetched.phone_numbers).unwrap_or_default();
+            let key = contact_natural_key(&fetched.display_name, &phone_json);
+            let record = payload::contact_payload(
+                &fetched.id,
+                &fetched.display_name,
+                &fetched.phone_numbers,
+                &fetched.emails,
+                fetched.organization.as_deref().unwrap_or(""),
+                fetched.photo_uri.as_deref().unwrap_or(""),
+                "{}",
+            );
+            let hash = record_hash(&record);
+            let prior = existing_by_id
+                .get(&fetched.id)
+                .or_else(|| existing_by_key.get(&key));
+            let mut rekey_old = None;
+            let kind = match prior {
+                None => ChangeKind::Add,
+                Some(row) => {
+                    let prior_hash = record_hash(&payload::contact_payload_from_record(row));
+                    if row.contact_id != fetched.id || prior_hash != hash {
+                        matched_keys.insert(row.natural_key.clone());
+                        if row.natural_key != key {
+                            rekey_old = Some((row.natural_key.clone(), prior_hash));
+                            ChangeKind::Add
+                        } else {
+                            ChangeKind::Upd
+                        }
+                    } else {
+                        matched_keys.insert(key.clone());
+                        continue;
+                    }
                 }
+            };
+            matched_keys.insert(key.clone());
+            ops.push(ChangeOp {
+                data_type: DataType::Contacts,
+                natural_key: key,
+                kind,
+                hash,
+                record: Some(record),
+            });
+            if let Some((old_key, old_hash)) = rekey_old {
+                ops.push(ChangeOp {
+                    data_type: DataType::Contacts,
+                    natural_key: old_key,
+                    kind: ChangeKind::Del,
+                    hash: old_hash,
+                    record: None,
+                });
             }
-        } else {
-            Self::fetch_messages_via_content(serial)?
-        };
+        }
 
-        let total = messages.len() as u64;
-        let mut synced = 0u64;
+        let deleted: Vec<&ContactRecord> = existing
+            .iter()
+            .filter(|row| !matched_keys.contains(&row.natural_key))
+            .collect();
+        Self::validate_deletion_count("contacts", deleted.len(), existing.len())?;
+        for row in deleted {
+            let record = payload::contact_payload_from_record(row);
+            ops.push(ChangeOp {
+                data_type: DataType::Contacts,
+                natural_key: row.natural_key.clone(),
+                kind: ChangeKind::Del,
+                hash: record_hash(&record),
+                record: None,
+            });
+        }
+        Ok(ops)
+    }
 
-        let existing_messages = self.db.get_messages(serial, None)
+    fn build_messages_ops(
+        db: &Database,
+        serial: &str,
+        messages: &[MessageWithHash],
+    ) -> Result<Vec<crate::backup::model::ChangeOp>> {
+        use crate::backup::canonical::record_hash;
+        use crate::backup::model::{ChangeKind, ChangeOp, DataType};
+        use crate::backup::natural_key::message_natural_key;
+        use crate::backup::payload;
+
+        let existing = db
+            .get_messages(serial, None)
             .map_err(|e| SyncError::Database(e.to_string()))?;
-
-        let mut existing_map: HashMap<String, MessageRecord> = existing_messages
-            .into_iter()
+        let existing_by_id: HashMap<String, MessageRecord> = existing
+            .iter()
+            .cloned()
             .map(|m| (m.message_id.clone(), m))
             .collect();
-
-        if messages.is_empty() && !existing_map.is_empty() {
-            return Err(SyncError::IncompleteSnapshot(
-                "messages query returned no rows; local messages were preserved".to_string(),
-            ));
-        }
-        let existing_count = existing_map.len();
-
-        for (idx, msg_with_hash) in messages.iter().enumerate() {
-            let needs_update = if let Some(existing) = existing_map.get(&msg_with_hash.id) {
-                let existing_hash = Self::compute_message_hash(existing);
-                existing_hash != msg_with_hash.hash
-            } else {
-                true
-            };
-
-            if needs_update {
-                self.db.upsert_message(
-                    serial,
-                    &msg_with_hash.id,
-                    &msg_with_hash.thread_id,
-                    &msg_with_hash.address,
-                    "",
-                    &msg_with_hash.body,
-                    &msg_with_hash.date.to_string(),
-                    &msg_with_hash.date_sent.to_string(),
-                    msg_with_hash.type_,
-                    if msg_with_hash.read { 1 } else { 0 },
-                    &msg_with_hash.hash,
-                ).map_err(|e| SyncError::Database(e.to_string()))?;
-                synced += 1;
-            }
-
-            existing_map.remove(&msg_with_hash.id);
-
-            if (idx + 1) % 50 == 0 || idx + 1 == messages.len() {
-                self.send_event(SyncEvent::Progress {
-                    serial: serial.to_string(),
-                    data_type: "messages".to_string(),
-                    current: (idx + 1) as u64,
-                    total,
-                });
-            }
-        }
-
-        Self::validate_deletion_count("messages", existing_map.len(), existing_count)?;
-        for (msg_id, _) in existing_map {
-            self.db.delete_message(serial, &msg_id)
-                .map_err(|e| SyncError::Database(e.to_string()))?;
-        }
-
-        info!("Synced {} messages for device {}", synced, serial);
-        Ok(synced)
-    }
-
-    fn sync_call_logs_blocking(&self, serial: &str, has_companion: bool) -> Result<u64> {
-        if !self.data_type_enabled("call_logs") {
-            info!("call_logs sync disabled by settings for {}", serial);
-            return Ok(0);
-        }
-        let lock = self.sync_lock(serial, "call_logs");
-        let _guard = lock.lock();
-        let _ = self.db.update_sync_state(serial, "call_logs", "syncing", 0, None);
-        self.send_event(SyncEvent::Started {
-            serial: serial.to_string(),
-            data_type: "call_logs".to_string(),
-        });
-
-        let result = self.sync_call_logs_impl(serial, has_companion);
-
-        match result {
-            Ok(count) => {
-                let _ = self.db.update_sync_state(serial, "call_logs", "completed", count as i64, None);
-                self.send_event(SyncEvent::Completed {
-                    serial: serial.to_string(),
-                    data_type: "call_logs".to_string(),
-                    items_synced: count,
-                });
-                Ok(count)
-            }
-            Err(e) => {
-                let _ = self.db.update_sync_state(serial, "call_logs", "error", 0, Some(&e.to_string()));
-                self.send_event(SyncEvent::Error {
-                    serial: serial.to_string(),
-                    data_type: "call_logs".to_string(),
-                    message: e.to_string(),
-                });
-                Err(e)
-            }
-        }
-    }
-
-    fn sync_call_logs_impl(&self, serial: &str, has_companion: bool) -> Result<u64> {
-        let call_logs = if has_companion {
-            match Self::fetch_call_logs_via_companion_adb(serial) {
-                Ok(logs) => logs,
-                Err(e) => {
-                    debug!("Companion ADB dump failed ({}), falling back to content provider", e);
-                    Self::fetch_call_logs_via_content(serial)?
-                }
-            }
-        } else {
-            Self::fetch_call_logs_via_content(serial)?
-        };
-
-        let total = call_logs.len() as u64;
-        let mut synced = 0u64;
-
-        let existing_logs = self.db.get_call_logs(serial)
-            .map_err(|e| SyncError::Database(e.to_string()))?;
-
-        let mut existing_map: HashMap<String, CallLogRecord> = existing_logs
-            .into_iter()
-            .map(|c| (c.call_id.clone(), c))
+        let existing_by_key: HashMap<String, MessageRecord> = existing
+            .iter()
+            .cloned()
+            .map(|m| (m.natural_key.clone(), m))
             .collect();
+        let mut matched_keys = std::collections::HashSet::new();
+        let mut ops = Vec::new();
 
-        if call_logs.is_empty() && !existing_map.is_empty() {
-            return Err(SyncError::IncompleteSnapshot(
-                "call log query returned no rows; local call logs were preserved".to_string(),
-            ));
-        }
-        let existing_count = existing_map.len();
-
-        for (idx, log_with_hash) in call_logs.iter().enumerate() {
-            let needs_update = if let Some(existing) = existing_map.get(&log_with_hash.id) {
-                let existing_hash = Self::compute_call_log_hash(existing);
-                existing_hash != log_with_hash.hash
-            } else {
-                true
+        for msg in messages {
+            let date = msg.date.to_string();
+            let date_sent = msg.date_sent.to_string();
+            let key = message_natural_key(&msg.address, &date, &date_sent, msg.type_, &msg.body);
+            let record = payload::message_payload(
+                &msg.id,
+                &msg.thread_id,
+                &msg.address,
+                "",
+                &msg.body,
+                &date,
+                &date_sent,
+                msg.type_,
+                if msg.read { 1 } else { 0 },
+            );
+            let hash = record_hash(&record);
+            let prior = existing_by_id
+                .get(&msg.id)
+                .or_else(|| existing_by_key.get(&key));
+            let mut rekey_old = None;
+            let kind = match prior {
+                None => ChangeKind::Add,
+                Some(row) => {
+                    let prior_hash = record_hash(&payload::message_payload_from_record(row));
+                    if row.message_id != msg.id || prior_hash != hash {
+                        matched_keys.insert(row.natural_key.clone());
+                        if row.natural_key != key {
+                            rekey_old = Some((row.natural_key.clone(), prior_hash));
+                            ChangeKind::Add
+                        } else {
+                            ChangeKind::Upd
+                        }
+                    } else {
+                        matched_keys.insert(key.clone());
+                        continue;
+                    }
+                }
             };
-
-            if needs_update {
-                self.db.upsert_call_log(
-                    serial,
-                    &log_with_hash.id,
-                    &log_with_hash.number,
-                    log_with_hash.cached_name.as_deref().unwrap_or(""),
-                    log_with_hash.type_,
-                    &log_with_hash.date.to_string(),
-                    log_with_hash.duration,
-                    &log_with_hash.hash,
-                ).map_err(|e| SyncError::Database(e.to_string()))?;
-                synced += 1;
-            }
-
-            existing_map.remove(&log_with_hash.id);
-
-            if (idx + 1) % 50 == 0 || idx + 1 == call_logs.len() {
-                self.send_event(SyncEvent::Progress {
-                    serial: serial.to_string(),
-                    data_type: "call_logs".to_string(),
-                    current: (idx + 1) as u64,
-                    total,
+            matched_keys.insert(key.clone());
+            ops.push(ChangeOp {
+                data_type: DataType::Messages,
+                natural_key: key,
+                kind,
+                hash,
+                record: Some(record),
+            });
+            if let Some((old_key, old_hash)) = rekey_old {
+                ops.push(ChangeOp {
+                    data_type: DataType::Messages,
+                    natural_key: old_key,
+                    kind: ChangeKind::Del,
+                    hash: old_hash,
+                    record: None,
                 });
             }
         }
 
-        Self::validate_deletion_count("call_logs", existing_map.len(), existing_count)?;
-        for (log_id, _) in existing_map {
-            self.db.delete_call_log(serial, &log_id)
-                .map_err(|e| SyncError::Database(e.to_string()))?;
+        let deleted: Vec<&MessageRecord> = existing
+            .iter()
+            .filter(|row| !matched_keys.contains(&row.natural_key))
+            .collect();
+        Self::validate_deletion_count("messages", deleted.len(), existing.len())?;
+        for row in deleted {
+            let record = payload::message_payload_from_record(row);
+            ops.push(ChangeOp {
+                data_type: DataType::Messages,
+                natural_key: row.natural_key.clone(),
+                kind: ChangeKind::Del,
+                hash: record_hash(&record),
+                record: None,
+            });
+        }
+        Ok(ops)
+    }
+
+    fn build_call_logs_ops(
+        db: &Database,
+        serial: &str,
+        call_logs: &[CallLogWithHash],
+    ) -> Result<Vec<crate::backup::model::ChangeOp>> {
+        use crate::backup::canonical::record_hash;
+        use crate::backup::model::{ChangeKind, ChangeOp, DataType};
+        use crate::backup::natural_key::call_log_natural_key;
+        use crate::backup::payload;
+
+        let existing = db
+            .get_call_logs(serial)
+            .map_err(|e| SyncError::Database(e.to_string()))?;
+        let existing_by_id: HashMap<String, CallLogRecord> = existing
+            .iter()
+            .cloned()
+            .map(|l| (l.call_id.clone(), l))
+            .collect();
+        let existing_by_key: HashMap<String, CallLogRecord> = existing
+            .iter()
+            .cloned()
+            .map(|l| (l.natural_key.clone(), l))
+            .collect();
+        let mut matched_keys = std::collections::HashSet::new();
+        let mut ops = Vec::new();
+
+        for log in call_logs {
+            let date = log.date.to_string();
+            let key = call_log_natural_key(&log.number, &date, log.duration, log.type_);
+            let record = payload::call_log_payload(
+                &log.id,
+                &log.number,
+                log.cached_name.as_deref().unwrap_or(""),
+                log.type_,
+                &date,
+                log.duration,
+            );
+            let hash = record_hash(&record);
+            let prior = existing_by_id
+                .get(&log.id)
+                .or_else(|| existing_by_key.get(&key));
+            let mut rekey_old = None;
+            let kind = match prior {
+                None => ChangeKind::Add,
+                Some(row) => {
+                    let prior_hash = record_hash(&payload::call_log_payload_from_record(row));
+                    if row.call_id != log.id || prior_hash != hash {
+                        matched_keys.insert(row.natural_key.clone());
+                        if row.natural_key != key {
+                            rekey_old = Some((row.natural_key.clone(), prior_hash));
+                            ChangeKind::Add
+                        } else {
+                            ChangeKind::Upd
+                        }
+                    } else {
+                        matched_keys.insert(key.clone());
+                        continue;
+                    }
+                }
+            };
+            matched_keys.insert(key.clone());
+            ops.push(ChangeOp {
+                data_type: DataType::CallLogs,
+                natural_key: key,
+                kind,
+                hash,
+                record: Some(record),
+            });
+            if let Some((old_key, old_hash)) = rekey_old {
+                ops.push(ChangeOp {
+                    data_type: DataType::CallLogs,
+                    natural_key: old_key,
+                    kind: ChangeKind::Del,
+                    hash: old_hash,
+                    record: None,
+                });
+            }
         }
 
-        info!("Synced {} call logs for device {}", synced, serial);
-        Ok(synced)
+        let deleted: Vec<&CallLogRecord> = existing
+            .iter()
+            .filter(|row| !matched_keys.contains(&row.natural_key))
+            .collect();
+        Self::validate_deletion_count("call_logs", deleted.len(), existing.len())?;
+        for row in deleted {
+            let record = payload::call_log_payload_from_record(row);
+            ops.push(ChangeOp {
+                data_type: DataType::CallLogs,
+                natural_key: row.natural_key.clone(),
+                kind: ChangeKind::Del,
+                hash: record_hash(&record),
+                record: None,
+            });
+        }
+        Ok(ops)
     }
 
     // ========== Companion App via Pure ADB ==========
@@ -836,12 +999,16 @@ impl SyncEngine {
                     let emails = Self::fetch_emails(serial, id)?;
                     let organization = Self::fetch_organization(serial, id)?;
 
-                    let hash = Self::compute_contact_hash_raw(
-                        id,
-                        display_name,
-                        &phone_numbers,
-                        &emails,
-                        organization.as_deref().unwrap_or(""),
+                    let hash = crate::backup::canonical::record_hash(
+                        &crate::backup::payload::contact_payload(
+                            id,
+                            display_name,
+                            &phone_numbers,
+                            &emails,
+                            organization.as_deref().unwrap_or(""),
+                            "",
+                            "{}",
+                        ),
                     );
 
                     contacts.push(ContactWithHash {
@@ -954,15 +1121,20 @@ impl SyncEngine {
                     let type_ = row.get("type").and_then(|s| s.parse().ok()).unwrap_or(0);
                     let read = row.get("read").map(|s| s == "1").unwrap_or(false);
 
-                    let hash = Self::compute_message_hash_raw(
-                        id,
-                        thread_id,
-                        address,
-                        body,
-                        date,
-                        date_sent,
-                        type_,
-                        read,
+                    let date_str = date.to_string();
+                    let date_sent_str = date_sent.to_string();
+                    let hash = crate::backup::canonical::record_hash(
+                        &crate::backup::payload::message_payload(
+                            id,
+                            thread_id,
+                            address,
+                            "",
+                            body,
+                            &date_str,
+                            &date_sent_str,
+                            type_,
+                            if read { 1 } else { 0 },
+                        ),
                     );
 
                     messages.push(MessageWithHash {
@@ -1002,10 +1174,16 @@ impl SyncEngine {
                     let date = row.get("date").and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
                     let duration = row.get("duration").and_then(|s| s.parse().ok()).unwrap_or(0);
 
-                    let hash = Self::compute_call_log_hash_raw(
-                        id, number,
-                        cached_name.as_deref(), type_,
-                        date, duration,
+                    let date_str = date.to_string();
+                    let hash = crate::backup::canonical::record_hash(
+                        &crate::backup::payload::call_log_payload(
+                            id,
+                            number,
+                            cached_name.as_deref().unwrap_or(""),
+                            type_,
+                            &date_str,
+                            duration,
+                        ),
                     );
 
                     call_logs.push(CallLogWithHash {
@@ -1048,110 +1226,6 @@ impl SyncEngine {
 
         if map.is_empty() { None } else { Some(map) }
     }
-
-    // ========== Hash Computation ==========
-
-    fn md5_hex(input: &str) -> String {
-        format!("{:x}", md5::compute(input.as_bytes()))
-    }
-
-    fn compute_contact_hash(contact: &ContactRecord) -> String {
-        let phone_numbers: Vec<String> = serde_json::from_str(&contact.phone_numbers).unwrap_or_default();
-        let emails: Vec<String> = serde_json::from_str(&contact.emails).unwrap_or_default();
-        Self::compute_contact_hash_raw(
-            &contact.contact_id,
-            &contact.display_name,
-            &phone_numbers,
-            &emails,
-            &contact.organization,
-        )
-    }
-
-    fn compute_contact_hash_raw(
-        id: &str,
-        display_name: &str,
-        phone_numbers: &[String],
-        emails: &[String],
-        organization: &str,
-    ) -> String {
-        Self::md5_hex(&format!(
-            "{}|{}|{}|{}|{}",
-            id,
-            display_name,
-            phone_numbers.join(","),
-            emails.join(","),
-            organization
-        ))
-    }
-
-    fn compute_message_hash(message: &MessageRecord) -> String {
-        let date: i64 = message.date.parse().unwrap_or(0);
-        let date_sent: i64 = message.date_sent.parse().unwrap_or(0);
-        let read = message.read != 0;
-        Self::compute_message_hash_raw(
-            &message.message_id,
-            &message.thread_id,
-            &message.address,
-            &message.body,
-            date,
-            date_sent,
-            message.msg_type,
-            read,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn compute_message_hash_raw(
-        id: &str,
-        thread_id: &str,
-        address: &str,
-        body: &str,
-        date: i64,
-        date_sent: i64,
-        type_: i32,
-        read: bool,
-    ) -> String {
-        Self::md5_hex(&format!(
-            "{}|{}|{}|{}|{}|{}|{}|{}",
-            id, thread_id, address, body, date, date_sent, type_, read
-        ))
-    }
-
-    fn compute_call_log_hash(log: &CallLogRecord) -> String {
-        let date: i64 = log.date.parse().unwrap_or(0);
-        let cached_name = if log.contact_name.is_empty() {
-            None
-        } else {
-            Some(log.contact_name.as_str())
-        };
-        Self::compute_call_log_hash_raw(
-            &log.call_id,
-            &log.number,
-            cached_name,
-            log.call_type,
-            date,
-            log.duration,
-        )
-    }
-
-    fn compute_call_log_hash_raw(
-        id: &str,
-        number: &str,
-        cached_name: Option<&str>,
-        type_: i32,
-        date: i64,
-        duration: i64,
-    ) -> String {
-        Self::md5_hex(&format!(
-            "{}|{}|{}|{}|{}|{}",
-            id,
-            number,
-            cached_name.unwrap_or("null"),
-            type_,
-            date,
-            duration
-        ))
-    }
 }
 
 impl Drop for SyncEngine {
@@ -1187,16 +1261,328 @@ mod tests {
     }
 
     #[test]
-    fn test_compute_hash_deterministic() {
-        let hash1 = SyncEngine::compute_contact_hash_raw("123", "张三", &["1234567890".to_string()], &["test@example.com".to_string()], "DroidLink");
-        let hash2 = SyncEngine::compute_contact_hash_raw("123", "张三", &["1234567890".to_string()], &["test@example.com".to_string()], "DroidLink");
-        assert_eq!(hash1, hash2);
+    fn build_contact_ops_detects_add_update_delete_and_natural_key_migration() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = std::sync::Arc::new(crate::db::Database::new(tmp.path()).unwrap());
+        let backup = std::sync::Arc::new(crate::backup::engine::BackupEngine::new(
+            db.clone(),
+            tmp.path(),
+        ));
+
+        let fetched = vec![ContactWithHash {
+            id: "10".into(),
+            display_name: "Alice".into(),
+            phone_numbers: vec!["+86 138-0000-0000".into()],
+            emails: vec![],
+            organization: None,
+            photo_uri: None,
+            hash: "ignored".into(),
+        }];
+        let ops = SyncEngine::build_contacts_ops(&db, "DEV1", &fetched).unwrap();
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].kind, crate::backup::model::ChangeKind::Add);
+        backup.commit_sync("DEV1", ops, "sync").unwrap().unwrap();
+
+        // Same natural key with a new device _id (simulating restore assigning new id)
+        let fetched_new_id = vec![ContactWithHash {
+            id: "11".into(),
+            ..fetched[0].clone()
+        }];
+        let ops = SyncEngine::build_contacts_ops(&db, "DEV1", &fetched_new_id).unwrap();
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].kind, crate::backup::model::ChangeKind::Upd);
+        backup.commit_sync("DEV1", ops, "sync").unwrap().unwrap();
+        let rows = db.get_contacts("DEV1").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].contact_id, "11");
+
+        let ops = SyncEngine::build_contacts_ops(&db, "DEV1", &[]).unwrap();
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].kind, crate::backup::model::ChangeKind::Del);
     }
 
     #[test]
-    fn test_compute_hash_different_data() {
-        let hash1 = SyncEngine::compute_contact_hash_raw("123", "张三", &["1234567890".to_string()], &[], "");
-        let hash2 = SyncEngine::compute_contact_hash_raw("123", "李四", &["1234567890".to_string()], &[], "");
-        assert_ne!(hash1, hash2);
+    fn build_message_ops_detects_add_update_delete() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = crate::db::Database::new(tmp.path()).unwrap();
+        let msg = MessageWithHash {
+            id: "20".into(),
+            thread_id: "t1".into(),
+            address: "13800000000".into(),
+            body: "hello".into(),
+            date: 1000,
+            date_sent: 900,
+            type_: 1,
+            read: true,
+            hash: "ignored".into(),
+        };
+        let ops = SyncEngine::build_messages_ops(&db, "DEV1", &[msg.clone()]).unwrap();
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].kind, crate::backup::model::ChangeKind::Add);
+        db.transaction(|tx| {
+            for op in &ops {
+                crate::backup::apply::apply_change_op(tx, "DEV1", op)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        let mut updated = msg.clone();
+        updated.body = "changed".into();
+        let ops = SyncEngine::build_messages_ops(&db, "DEV1", &[updated]).unwrap();
+        assert_eq!(ops.len(), 2);
+        assert_eq!(ops[0].kind, crate::backup::model::ChangeKind::Add);
+        assert_eq!(ops[1].kind, crate::backup::model::ChangeKind::Del);
+        db.transaction(|tx| {
+            for op in &ops {
+                crate::backup::apply::apply_change_op(tx, "DEV1", op)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        let ops = SyncEngine::build_messages_ops(&db, "DEV1", &[]).unwrap();
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].kind, crate::backup::model::ChangeKind::Del);
+    }
+
+    #[test]
+    fn build_call_log_ops_detects_add_update_delete() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = crate::db::Database::new(tmp.path()).unwrap();
+        let log = CallLogWithHash {
+            id: "30".into(),
+            number: "13800000000".into(),
+            cached_name: Some("Alice".into()),
+            type_: 1,
+            date: 1000,
+            duration: 5,
+            hash: "ignored".into(),
+        };
+        let ops = SyncEngine::build_call_logs_ops(&db, "DEV1", &[log.clone()]).unwrap();
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].kind, crate::backup::model::ChangeKind::Add);
+        db.transaction(|tx| {
+            for op in &ops {
+                crate::backup::apply::apply_change_op(tx, "DEV1", op)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        let mut updated = log.clone();
+        updated.duration = 9;
+        let ops = SyncEngine::build_call_logs_ops(&db, "DEV1", &[updated]).unwrap();
+        assert_eq!(ops.len(), 2);
+        assert_eq!(ops[0].kind, crate::backup::model::ChangeKind::Add);
+        assert_eq!(ops[1].kind, crate::backup::model::ChangeKind::Del);
+        db.transaction(|tx| {
+            for op in &ops {
+                crate::backup::apply::apply_change_op(tx, "DEV1", op)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        let ops = SyncEngine::build_call_logs_ops(&db, "DEV1", &[]).unwrap();
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].kind, crate::backup::model::ChangeKind::Del);
+    }
+
+    #[test]
+    fn contact_rekey_replays_to_live_db_and_history() {
+        use crate::backup::model::ChangeKind;
+        use crate::backup::payload;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = std::sync::Arc::new(crate::db::Database::new(tmp.path()).unwrap());
+        let backup = std::sync::Arc::new(crate::backup::engine::BackupEngine::new(
+            db.clone(),
+            tmp.path(),
+        ));
+        let fetched = vec![ContactWithHash {
+            id: "10".into(),
+            display_name: "Alice".into(),
+            phone_numbers: vec!["+86 138-0000-0000".into()],
+            emails: vec![],
+            organization: None,
+            photo_uri: None,
+            hash: "ignored".into(),
+        }];
+        let ops = SyncEngine::build_contacts_ops(&db, "DEV1", &fetched).unwrap();
+        let r1 = backup.commit_sync("DEV1", ops, "sync").unwrap().unwrap();
+
+        let rekeyed = vec![ContactWithHash {
+            phone_numbers: vec!["+86 139-0000-0000".into()],
+            ..fetched[0].clone()
+        }];
+        let old_key = crate::backup::natural_key::contact_natural_key(
+            &fetched[0].display_name,
+            &serde_json::to_string(&fetched[0].phone_numbers).unwrap(),
+        );
+        let new_key = crate::backup::natural_key::contact_natural_key(
+            &rekeyed[0].display_name,
+            &serde_json::to_string(&rekeyed[0].phone_numbers).unwrap(),
+        );
+        assert_ne!(old_key, new_key);
+        let ops = SyncEngine::build_contacts_ops(&db, "DEV1", &rekeyed).unwrap();
+        assert_eq!(ops.len(), 2);
+        assert!(ops
+            .iter()
+            .any(|op| op.natural_key == old_key && op.kind == ChangeKind::Del));
+        let r2 = backup.commit_sync("DEV1", ops, "sync").unwrap().unwrap();
+
+        let live = db.get_contacts("DEV1").unwrap();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].natural_key, new_key);
+        let materialized = backup.materialize_snapshot(&r2.snapshot_id).unwrap();
+        assert_eq!(materialized.len(), 1);
+        assert_eq!(materialized[0].natural_key, new_key);
+        let expected = payload::contact_payload_from_record(&live[0]);
+        assert_eq!(materialized[0].record.as_ref(), Some(&expected));
+        let snap = backup.get_snapshot(&r2.snapshot_id).unwrap();
+        let counts: std::collections::BTreeMap<String, i64> =
+            serde_json::from_str(&snap.counts).unwrap();
+        assert_eq!(counts.get("contacts"), Some(&1));
+        let old_history =
+            crate::backup::repo::list_history(&db, "DEV1", "contacts", &old_key).unwrap();
+        assert_eq!(old_history.last().unwrap().seq, r2.seq);
+        assert_eq!(old_history.last().unwrap().op, "del");
+        assert!(backup.verify_snapshot(&r2.snapshot_id).unwrap().ok);
+        let first = backup.materialize_snapshot(&r1.snapshot_id).unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].natural_key, old_key);
+    }
+
+    #[test]
+    fn message_rekey_replays_to_live_db_and_history() {
+        use crate::backup::model::ChangeKind;
+        use crate::backup::payload;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = std::sync::Arc::new(crate::db::Database::new(tmp.path()).unwrap());
+        let backup = std::sync::Arc::new(crate::backup::engine::BackupEngine::new(
+            db.clone(),
+            tmp.path(),
+        ));
+        let msg = MessageWithHash {
+            id: "20".into(),
+            thread_id: "t1".into(),
+            address: "13800000000".into(),
+            body: "hello".into(),
+            date: 1000,
+            date_sent: 900,
+            type_: 1,
+            read: true,
+            hash: "ignored".into(),
+        };
+        let old_key = crate::backup::natural_key::message_natural_key(
+            &msg.address,
+            &msg.date.to_string(),
+            &msg.date_sent.to_string(),
+            msg.type_,
+            &msg.body,
+        );
+        let ops = SyncEngine::build_messages_ops(&db, "DEV1", &[msg.clone()]).unwrap();
+        backup.commit_sync("DEV1", ops, "sync").unwrap().unwrap();
+
+        let mut updated = msg.clone();
+        updated.body = "changed".into();
+        let new_key = crate::backup::natural_key::message_natural_key(
+            &updated.address,
+            &updated.date.to_string(),
+            &updated.date_sent.to_string(),
+            updated.type_,
+            &updated.body,
+        );
+        assert_ne!(old_key, new_key);
+        let ops = SyncEngine::build_messages_ops(&db, "DEV1", &[updated]).unwrap();
+        assert_eq!(ops.len(), 2);
+        assert!(ops
+            .iter()
+            .any(|op| op.natural_key == old_key && op.kind == ChangeKind::Del));
+        let r2 = backup.commit_sync("DEV1", ops, "sync").unwrap().unwrap();
+
+        let live = db.get_messages("DEV1", None).unwrap();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].natural_key, new_key);
+        let materialized = backup.materialize_snapshot(&r2.snapshot_id).unwrap();
+        assert_eq!(materialized.len(), 1);
+        assert_eq!(materialized[0].natural_key, new_key);
+        let expected = payload::message_payload_from_record(&live[0]);
+        assert_eq!(materialized[0].record.as_ref(), Some(&expected));
+        let snap = backup.get_snapshot(&r2.snapshot_id).unwrap();
+        let counts: std::collections::BTreeMap<String, i64> =
+            serde_json::from_str(&snap.counts).unwrap();
+        assert_eq!(counts.get("messages"), Some(&1));
+        let old_history =
+            crate::backup::repo::list_history(&db, "DEV1", "messages", &old_key).unwrap();
+        assert_eq!(old_history.last().unwrap().seq, r2.seq);
+        assert_eq!(old_history.last().unwrap().op, "del");
+        assert!(backup.verify_snapshot(&r2.snapshot_id).unwrap().ok);
+    }
+
+    #[test]
+    fn call_log_rekey_replays_to_live_db_and_history() {
+        use crate::backup::model::ChangeKind;
+        use crate::backup::payload;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = std::sync::Arc::new(crate::db::Database::new(tmp.path()).unwrap());
+        let backup = std::sync::Arc::new(crate::backup::engine::BackupEngine::new(
+            db.clone(),
+            tmp.path(),
+        ));
+        let log = CallLogWithHash {
+            id: "30".into(),
+            number: "13800000000".into(),
+            cached_name: Some("Alice".into()),
+            type_: 1,
+            date: 1000,
+            duration: 5,
+            hash: "ignored".into(),
+        };
+        let old_key = crate::backup::natural_key::call_log_natural_key(
+            &log.number,
+            &log.date.to_string(),
+            log.duration,
+            log.type_,
+        );
+        let ops = SyncEngine::build_call_logs_ops(&db, "DEV1", &[log.clone()]).unwrap();
+        backup.commit_sync("DEV1", ops, "sync").unwrap().unwrap();
+
+        let mut updated = log.clone();
+        updated.duration = 9;
+        let new_key = crate::backup::natural_key::call_log_natural_key(
+            &updated.number,
+            &updated.date.to_string(),
+            updated.duration,
+            updated.type_,
+        );
+        assert_ne!(old_key, new_key);
+        let ops = SyncEngine::build_call_logs_ops(&db, "DEV1", &[updated]).unwrap();
+        assert_eq!(ops.len(), 2);
+        assert!(ops
+            .iter()
+            .any(|op| op.natural_key == old_key && op.kind == ChangeKind::Del));
+        let r2 = backup.commit_sync("DEV1", ops, "sync").unwrap().unwrap();
+
+        let live = db.get_call_logs("DEV1").unwrap();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].natural_key, new_key);
+        let materialized = backup.materialize_snapshot(&r2.snapshot_id).unwrap();
+        assert_eq!(materialized.len(), 1);
+        assert_eq!(materialized[0].natural_key, new_key);
+        let expected = payload::call_log_payload_from_record(&live[0]);
+        assert_eq!(materialized[0].record.as_ref(), Some(&expected));
+        let snap = backup.get_snapshot(&r2.snapshot_id).unwrap();
+        let counts: std::collections::BTreeMap<String, i64> =
+            serde_json::from_str(&snap.counts).unwrap();
+        assert_eq!(counts.get("call_logs"), Some(&1));
+        let old_history =
+            crate::backup::repo::list_history(&db, "DEV1", "call_logs", &old_key).unwrap();
+        assert_eq!(old_history.last().unwrap().seq, r2.seq);
+        assert_eq!(old_history.last().unwrap().op, "del");
+        assert!(backup.verify_snapshot(&r2.snapshot_id).unwrap().ok);
     }
 }
