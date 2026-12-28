@@ -45,7 +45,7 @@ jobs:
             target: linux
           - platform: windows-2022
             target: windows
-          - platform: macos-15
+          - platform: macos-26
             target: macos
 
     runs-on: ${{ matrix.platform }}
