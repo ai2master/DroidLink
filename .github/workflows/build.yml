@@ -321,7 +321,11 @@ jobs:
           else
             shasum -a 1 -c platform-tools.sha1
           fi
-          unzip -q platform-tools.zip
+          if [ "${{ matrix.target }}" == "windows" ]; then
+            powershell.exe -NoProfile -Command "Expand-Archive -LiteralPath 'platform-tools.zip' -DestinationPath '.' -Force"
+          else
+            unzip -q platform-tools.zip
+          fi
           if [ "${{ matrix.target }}" == "windows" ]; then
             cp platform-tools/adb.exe src-tauri/resources/adb/
             cp platform-tools/AdbWinApi.dll src-tauri/resources/adb/
