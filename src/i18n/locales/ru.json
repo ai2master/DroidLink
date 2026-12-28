@@ -392,6 +392,7 @@
     "restoreDefaultIME": "Восстановить IME по умолчанию",
     "currentIME": "Текущий IME",
     "inputPlaceholder": "Введите китайский, японский, корейский, emoji или любой текст здесь...",
+    "directInputHint": "Вводите текст напрямую с помощью системной раскладки (включая китайскую) — текст отправляется автоматически. Само окно scrcpy поддерживает только ASCII.",
     "ctrlEnterHint": "Совет: Нажмите Ctrl+Enter или Cmd+Enter для быстрой отправки",
     "sendText": "Отправить текст",
     "backspace": "Удалить",
@@ -441,7 +442,18 @@
     "cameraResolution": "Разрешение (напр. 1920x1080)",
     "cameraFps": "FPS (0 = по умолчанию)",
     "cameraAspectRatio": "Соотношение сторон (напр. 16:9)",
-    "cameraRequirement": "Требуется Android 12+ и scrcpy 2.1+"
+    "cameraRequirement": "Требуется Android 12+ и scrcpy 2.1+",
+    "inputModeHostIme": "Прямой ввод с клавиатуры компьютера",
+    "inputModeHostImeDesc": "Использует DroidLink IME: вводите китайский, японский, корейский текст или эмодзи на компьютере и отправляйте на телефон.",
+    "inputModePhoneIme": "Клавиатура телефона с подсказками",
+    "inputModePhoneImeDesc": "Передаёт нажатия через UHID встроенной клавиатуре телефона с подсказками и автозаменой. Сначала переключите раскладку компьютера на английскую.",
+    "inputModeSwitchHint": "Переключение применяется сразу, без перезапуска трансляции.",
+    "inputModeUhidFallback": "UHID недоступен; scrcpy перешёл на ввод через SDK. Доступен только прямой ввод с компьютера.",
+    "inputModeSwitching": "Переключение…",
+    "inputModeHostInactive": "Запустите трансляцию, чтобы использовать прямой ввод с компьютера.",
+    "openHardKeyboardSettings": "Открыть настройки физической клавиатуры телефона",
+    "inputModeUhidBadge": "UHID (физическая клавиатура)",
+    "inputModeSdkBadge": "Резервный режим SDK"
   },
   "transfer": {
     "title": "Передача",

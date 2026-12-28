@@ -1,6 +1,6 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import {
-  Play, Pause, Send, Trash2, CornerDownLeft, Eraser, Pen,
+  Play, Pause, Trash2, CornerDownLeft, Eraser, Pen,
   ChevronDown, ChevronRight, Settings, Camera,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
@@ -15,7 +15,19 @@ import { useToast } from '../components/ui/toast';
 import { Badge } from '../components/ui/badge';
 import { cn } from '../utils/cn';
 
-type InputMode = 'droidlink_ime' | 'keyboard_passthrough';
+type InputMode = 'host_ime' | 'phone_ime';
+type KeyboardMode = 'uhid' | 'sdk';
+
+interface InputState {
+  mode: InputMode;
+  effectiveMode: InputMode;
+  scrcpyRunning: boolean;
+  keyboardMode: KeyboardMode | null;
+  hostImeActive: boolean;
+  heartbeatIntervalMs: number;
+  leaseTtlMs: number;
+  lastError: string | null;
+}
 
 export default function ScreenMirror() {
   const { t } = useTranslation();
@@ -62,13 +74,19 @@ export default function ScreenMirror() {
   });
   const [showAdvanced, setShowAdvanced] = useState(false);
 
-  const [inputMode, setInputMode] = useState<InputMode>('droidlink_ime');
-  const [textInput, setTextInput] = useState('');
-  const [passthroughInput, setPassthroughInput] = useState('');
-  const [imeEnabled, setImeEnabled] = useState(false);
-  const [imeStatus, setImeStatus] = useState<string>('');
+  const [inputState, setInputState] = useState<InputState | null>(null);
+  const [inputSwitching, setInputSwitching] = useState(false);
+  const [directInput, setDirectInput] = useState('');
   const [deviceImes, setDeviceImes] = useState<string[]>([]);
   const [currentIme, setCurrentIme] = useState('');
+
+  // 电脑输入法直输状态 / Host IME direct typing state
+  const directComposingRef = useRef(false);
+  const directValueRef = useRef('');
+  const directSkipChangeRef = useRef(false);
+  const directPendingRef = useRef('');
+  const directFlushTimerRef = useRef<number | null>(null);
+  const directQueueRef = useRef<Promise<void>>(Promise.resolve());
 
   const checkScrcpy = useCallback(async () => {
     try {
@@ -81,6 +99,16 @@ export default function ScreenMirror() {
       setScrcpyError(String(err));
     }
   }, []);
+
+  const loadInputState = useCallback(async () => {
+    if (!device) return;
+    try {
+      const state = await tauriInvoke<InputState>('get_input_state', { serial: device.serial });
+      setInputState(state);
+    } catch (err) {
+      console.error('Failed to load input state', err);
+    }
+  }, [device]);
 
   const checkRunning = useCallback(async () => {
     if (!device) return;
@@ -97,7 +125,6 @@ export default function ScreenMirror() {
       setDeviceImes(imes);
       const current = await tauriInvoke<string>('get_current_ime', { serial: device.serial });
       setCurrentIme(current);
-      setImeEnabled(current.includes('com.droidlink'));
     } catch {}
   }, [device]);
 
@@ -106,8 +133,9 @@ export default function ScreenMirror() {
     if (device) {
       checkRunning();
       loadDeviceImes();
+      loadInputState();
     }
-  }, [device, checkScrcpy, checkRunning, loadDeviceImes]);
+  }, [device, checkScrcpy, checkRunning, loadDeviceImes, loadInputState]);
 
   // 轮询检测 scrcpy 进程是否退出 (用户手动关闭窗口时自动更新按钮状态)
   // Poll to detect scrcpy process exit (auto-update button when user closes the window)
@@ -118,13 +146,30 @@ export default function ScreenMirror() {
         const stillRunning = await tauriInvoke<boolean>('is_scrcpy_running', { serial: device.serial });
         if (!stillRunning) {
           setRunning(false);
+          loadDeviceImes();
+          loadInputState();
         }
       } catch {
         setRunning(false);
       }
     }, 2000);
     return () => clearInterval(interval);
-  }, [running, device]);
+  }, [running, device, loadDeviceImes, loadInputState]);
+
+  // 切换设备或卸载时丢弃未发送的直输文本 / Drop pending direct input on device change/unmount
+  useEffect(() => {
+    return () => {
+      if (directFlushTimerRef.current !== null) {
+        clearTimeout(directFlushTimerRef.current);
+        directFlushTimerRef.current = null;
+      }
+      directPendingRef.current = '';
+      directValueRef.current = '';
+      directComposingRef.current = false;
+      directSkipChangeRef.current = false;
+      setDirectInput('');
+    };
+  }, [device?.serial]);
 
   const startMirror = async () => {
     if (!device) return;
@@ -163,92 +208,172 @@ export default function ScreenMirror() {
       });
       setRunning(true);
       toast.success(t('screenMirror.startMirror'));
+      await Promise.all([loadInputState(), loadDeviceImes()]);
     } catch (err: any) {
+      await loadInputState();
       toast.error(`${t('common.error')}: ${err}`);
     }
   };
 
   const stopMirror = async () => {
     if (!device) return;
+    let succeeded = false;
     try {
       await tauriInvoke('stop_scrcpy', { serial: device.serial });
+      succeeded = true;
+    } catch (err: any) {
+      toast.error(`${t('common.error')}: ${err}`);
+    } finally {
       setRunning(false);
+      await Promise.all([loadInputState(), loadDeviceImes()]);
+    }
+    if (succeeded) {
       toast.success(t('screenMirror.stopMirror'));
-    } catch (err: any) {
-      toast.error(`${t('common.error')}: ${err}`);
     }
   };
 
-  const sendText = async () => {
-    if (!device || !textInput) return;
+  const enqueueDirect = (task: () => Promise<void>) => {
+    directQueueRef.current = directQueueRef.current
+      .then(task)
+      .catch((err) => {
+        toast.error(`${t('common.error')}: ${err}`);
+      });
+  };
+
+  const flushDirectText = () => {
+    if (directFlushTimerRef.current !== null) {
+      clearTimeout(directFlushTimerRef.current);
+      directFlushTimerRef.current = null;
+    }
+    const text = directPendingRef.current;
+    if (!text || !device) return;
+    directPendingRef.current = '';
+    const serial = device.serial;
+    enqueueDirect(() => tauriInvoke('send_text_to_device', { serial, text }));
+  };
+
+  const queueDirectText = (text: string) => {
+    if (!text) return;
+    directPendingRef.current += text;
+    if (directFlushTimerRef.current !== null) {
+      clearTimeout(directFlushTimerRef.current);
+    }
+    // Batch quickly typed ASCII while keeping IME commits responsive.
+    directFlushTimerRef.current = window.setTimeout(flushDirectText, 20);
+  };
+
+  const queueDirectKey = (keyCode: number) => {
+    flushDirectText();
+    if (!device) return;
+    const serial = device.serial;
+    if (keyCode === 67) {
+      enqueueDirect(() => tauriInvoke('send_backspace_to_device', { serial, count: 1 }));
+    } else if (keyCode === 66) {
+      enqueueDirect(() => tauriInvoke('send_enter_to_device', { serial }));
+    } else {
+      enqueueDirect(() => tauriInvoke('send_key_to_device', { serial, keyCode }));
+    }
+  };
+
+  const clearDirectInput = () => {
+    directValueRef.current = '';
+    setDirectInput('');
+  };
+
+  const handleDirectChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
+    const value = e.target.value;
+    directValueRef.current = value;
+    setDirectInput(value);
+    if (directComposingRef.current) return;
+    if (directSkipChangeRef.current) {
+      directSkipChangeRef.current = false;
+      clearDirectInput();
+      return;
+    }
+    if (value) {
+      queueDirectText(value);
+      clearDirectInput();
+    }
+  };
+
+  const handleDirectCompositionStart = () => {
+    directComposingRef.current = true;
+  };
+
+  const handleDirectCompositionEnd = (e: React.CompositionEvent<HTMLTextAreaElement>) => {
+    directComposingRef.current = false;
+    const committed = e.data;
+    clearDirectInput();
+    if (committed) {
+      // Suppress any trailing change event carrying the same committed text.
+      directSkipChangeRef.current = true;
+      queueDirectText(committed);
+    } else {
+      directSkipChangeRef.current = false;
+    }
+    // Some WebViews do not emit a trailing change event after compositionend.
+    window.setTimeout(() => {
+      directSkipChangeRef.current = false;
+      const value = directValueRef.current;
+      if (value) {
+        queueDirectText(value);
+        clearDirectInput();
+      }
+    }, 0);
+  };
+
+  const handleDirectKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (directComposingRef.current || e.nativeEvent.isComposing) return;
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.key === 'Backspace' && directValueRef.current === '') {
+      e.preventDefault();
+      queueDirectKey(67);
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      queueDirectKey(66);
+    } else if (e.key === 'Tab') {
+      e.preventDefault();
+      queueDirectKey(61);
+    } else if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      queueDirectKey(21);
+    } else if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      queueDirectKey(22);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      queueDirectKey(19);
+    } else if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      queueDirectKey(20);
+    } else if (e.key === 'Delete') {
+      e.preventDefault();
+      queueDirectKey(112);
+    }
+  };
+
+  const handleInputModeChange = async (mode: InputMode) => {
+    if (!device || inputSwitching) return;
+    setInputSwitching(true);
     try {
-      await tauriInvoke('send_text_to_device', { serial: device.serial, text: textInput });
-      toast.success(t('screenMirror.sendText'));
-      setTextInput('');
+      const state = await tauriInvoke<InputState>('set_input_mode', {
+        serial: device.serial,
+        mode,
+      });
+      setInputState(state);
+      await loadDeviceImes();
     } catch (err: any) {
       toast.error(`${t('common.error')}: ${err}`);
+      await loadInputState();
+    } finally {
+      setInputSwitching(false);
     }
   };
 
-  const sendBackspace = async (count: number = 1) => {
+  const openHardKeyboardSettings = async () => {
     if (!device) return;
     try {
-      await tauriInvoke('send_backspace_to_device', { serial: device.serial, count });
-    } catch (err: any) {
-      toast.error(`${t('common.error')}: ${err}`);
-    }
-  };
-
-  const sendEnter = async () => {
-    if (!device) return;
-    try {
-      await tauriInvoke('send_enter_to_device', { serial: device.serial });
-    } catch (err: any) {
-      toast.error(`${t('common.error')}: ${err}`);
-    }
-  };
-
-  const setupIME = async () => {
-    if (!device) return;
-    try {
-      const imeId = await tauriInvoke<string>('setup_droidlink_ime', { serial: device.serial });
-      setImeEnabled(true);
-      setImeStatus(imeId);
-      setCurrentIme(imeId);
-      toast.success(t('screenMirror.enableDroidLinkIME'));
-    } catch (err: any) {
-      toast.error(`${t('common.error')}: ${err}`);
-    }
-  };
-
-  const restoreIME = async () => {
-    if (!device) return;
-    try {
-      await tauriInvoke('restore_default_ime', { serial: device.serial });
-      setImeEnabled(false);
-      setImeStatus('');
-      loadDeviceImes();
-      toast.success(t('screenMirror.restoreDefaultIME'));
-    } catch (err: any) {
-      toast.error(`${t('common.error')}: ${err}`);
-    }
-  };
-
-  const sendPassthroughText = async () => {
-    if (!device || !passthroughInput) return;
-    try {
-      await tauriInvoke('passthrough_text', { serial: device.serial, text: passthroughInput });
-      toast.success(t('screenMirror.sendText'));
-      setPassthroughInput('');
-    } catch (err: any) {
-      toast.error(`${t('common.error')}: ${err}`);
-    }
-  };
-
-  const sendPassthroughKey = async (keyCode: number) => {
-    if (!device) return;
-    try {
-      await tauriInvoke('passthrough_keyevent', { serial: device.serial, keyCode });
+      await tauriInvoke('open_hard_keyboard_settings', { serial: device.serial });
     } catch (err: any) {
       toast.error(`${t('common.error')}: ${err}`);
     }
@@ -264,6 +389,14 @@ export default function ScreenMirror() {
       toast.error(`${t('common.error')}: ${err}`);
     }
   };
+
+  const selectedMode: InputMode = inputState
+    ? (inputState.scrcpyRunning ? inputState.effectiveMode : inputState.mode)
+    : 'host_ime';
+  const hostImeActive = inputState?.hostImeActive ?? false;
+  const phoneUnavailable =
+    inputState?.scrcpyRunning === true && inputState.keyboardMode === 'sdk';
+  const phoneImes = deviceImes.filter((ime) => !ime.includes('com.droidlink'));
 
   if (!device) {
     return (
@@ -321,84 +454,92 @@ export default function ScreenMirror() {
           <div className="font-semibold text-[var(--font-size-base)] mb-3 flex items-center gap-2">
             <Pen size={16} />
             {t('screenMirror.inputMode')}
+            {running && inputState?.keyboardMode && (
+              <Badge variant={inputState.keyboardMode === 'uhid' ? 'info' : 'warning'}>
+                {inputState.keyboardMode === 'uhid'
+                  ? t('screenMirror.inputModeUhidBadge')
+                  : t('screenMirror.inputModeSdkBadge')}
+              </Badge>
+            )}
           </div>
-          <div className="flex gap-2 mb-4">
+          <div className="flex gap-2 mb-2">
             <button
-              onClick={() => setInputMode('droidlink_ime')}
+              onClick={() => handleInputModeChange('host_ime')}
+              disabled={inputSwitching}
               className={cn(
-                "px-4 py-2 rounded-[var(--border-radius)] border transition-colors",
-                inputMode === 'droidlink_ime'
+                "px-4 py-2 rounded-[var(--border-radius)] border transition-colors disabled:opacity-60",
+                selectedMode === 'host_ime'
                   ? "bg-emerald-500 text-white border-emerald-500"
                   : "bg-white text-gray-700 border-border hover:bg-gray-50"
               )}
             >
-              {t('screenMirror.inputModeDroidLink')}
+              {t('screenMirror.inputModeHostIme')}
             </button>
             <button
-              onClick={() => setInputMode('keyboard_passthrough')}
+              onClick={() => handleInputModeChange('phone_ime')}
+              disabled={inputSwitching || phoneUnavailable}
+              title={phoneUnavailable ? t('screenMirror.inputModeUhidFallback') : undefined}
               className={cn(
-                "px-4 py-2 rounded-[var(--border-radius)] border transition-colors",
-                inputMode === 'keyboard_passthrough'
+                "px-4 py-2 rounded-[var(--border-radius)] border transition-colors disabled:opacity-50 disabled:cursor-not-allowed",
+                selectedMode === 'phone_ime'
                   ? "bg-emerald-500 text-white border-emerald-500"
                   : "bg-white text-gray-700 border-border hover:bg-gray-50"
               )}
             >
-              {t('screenMirror.inputModePassthrough')}
+              {t('screenMirror.inputModePhoneIme')}
             </button>
+          </div>
+          <div className="text-[var(--font-size-xs)] text-gray-500 mb-3">
+            {inputSwitching
+              ? t('screenMirror.inputModeSwitching')
+              : t('screenMirror.inputModeSwitchHint')}
           </div>
 
-          {inputMode === 'droidlink_ime' && (
+          {phoneUnavailable && (
+            <div className="flex gap-2 p-3 mb-4 rounded-[var(--border-radius)] bg-yellow-50 border border-yellow-200 text-[var(--font-size-sm)]">
+              <span className="text-yellow-800">{t('screenMirror.inputModeUhidFallback')}</span>
+            </div>
+          )}
+          {inputState?.lastError && (
+            <div className="flex gap-2 p-3 mb-4 rounded-[var(--border-radius)] bg-red-50 border border-red-200 text-[var(--font-size-sm)]">
+              <span className="text-red-800">{inputState.lastError}</span>
+            </div>
+          )}
+
+          {selectedMode === 'host_ime' && (
             <div className="flex flex-col gap-4">
               <div className="flex gap-2 p-3 rounded-[var(--border-radius)] bg-emerald-50 border border-emerald-200 text-[var(--font-size-sm)]">
-                <span className="text-emerald-800">{t('screenMirror.inputModeDroidLinkDesc')}</span>
+                <span className="text-emerald-800">{t('screenMirror.inputModeHostImeDesc')}</span>
               </div>
 
-              <div>
-                <div className="flex items-center gap-2 mb-2">
-                  {!imeEnabled ? (
-                    <Button variant="primary" onClick={setupIME}>
-                      <Pen size={16} />
-                      {t('screenMirror.enableDroidLinkIME')}
-                    </Button>
-                  ) : (
-                    <Button onClick={restoreIME}>
-                      <Pen size={16} />
-                      {t('screenMirror.restoreDefaultIME')}
-                    </Button>
-                  )}
-                  {imeEnabled && <Badge variant="success">{t('screenMirror.imeEnabled')}</Badge>}
+              {!hostImeActive && (
+                <div className="text-[var(--font-size-xs)] text-gray-500">
+                  {t('screenMirror.inputModeHostInactive')}
                 </div>
-                {imeStatus && (
-                  <div className="text-[var(--font-size-xs)] text-gray-500">
-                    {t('screenMirror.currentIME')}: {imeStatus}
-                  </div>
-                )}
-              </div>
+              )}
 
               <Textarea
-                value={textInput}
-                onChange={(e) => setTextInput(e.target.value)}
+                value={directInput}
+                onChange={handleDirectChange}
+                onCompositionStart={handleDirectCompositionStart}
+                onCompositionEnd={handleDirectCompositionEnd}
+                onKeyDown={handleDirectKeyDown}
                 placeholder={t('screenMirror.inputPlaceholder')}
                 rows={3}
-                disabled={!imeEnabled}
-                onKeyDown={(e) => { if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') sendText(); }}
+                disabled={!hostImeActive}
               />
-              <div className="text-[var(--font-size-xs)] text-gray-500">{t('screenMirror.ctrlEnterHint')}</div>
+              <div className="text-[var(--font-size-xs)] text-gray-500">{t('screenMirror.directInputHint')}</div>
 
               <div className="flex flex-wrap gap-2">
-                <Button variant="primary" onClick={sendText} disabled={!imeEnabled || !textInput}>
-                  <Send size={16} />
-                  {t('screenMirror.sendText')}
-                </Button>
-                <Button onClick={() => sendBackspace(1)} disabled={!imeEnabled}>
+                <Button onClick={() => queueDirectKey(67)} disabled={!hostImeActive}>
                   <Trash2 size={16} />
                   {t('screenMirror.backspace')}
                 </Button>
-                <Button onClick={sendEnter} disabled={!imeEnabled}>
+                <Button onClick={() => queueDirectKey(66)} disabled={!hostImeActive}>
                   <CornerDownLeft size={16} />
                   {t('screenMirror.enter')}
                 </Button>
-                <Button onClick={() => setTextInput('')} disabled={!textInput}>
+                <Button onClick={clearDirectInput} disabled={!directInput}>
                   <Eraser size={16} />
                   {t('common.clear')}
                 </Button>
@@ -406,13 +547,20 @@ export default function ScreenMirror() {
             </div>
           )}
 
-          {inputMode === 'keyboard_passthrough' && (
+          {selectedMode === 'phone_ime' && (
             <div className="flex flex-col gap-4">
               <div className="flex gap-2 p-3 rounded-[var(--border-radius)] bg-emerald-50 border border-emerald-200 text-[var(--font-size-sm)]">
-                <span className="text-emerald-800">{t('screenMirror.inputModePassthroughDesc')}</span>
+                <span className="text-emerald-800">{t('screenMirror.inputModePhoneImeDesc')}</span>
               </div>
 
-              {deviceImes.length > 0 && (
+              <div>
+                <Button onClick={openHardKeyboardSettings}>
+                  <Settings size={16} />
+                  {t('screenMirror.openHardKeyboardSettings')}
+                </Button>
+              </div>
+
+              {phoneImes.length > 0 && (
                 <div>
                   <div className="mb-2 font-medium text-[var(--font-size-sm)]">{t('screenMirror.switchIME')}</div>
                   <Select value={currentIme} onValueChange={switchDeviceIme}>
@@ -420,7 +568,7 @@ export default function ScreenMirror() {
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
-                      {deviceImes.map((ime) => (
+                      {phoneImes.map((ime) => (
                         <SelectItem key={ime} value={ime}>
                           {ime.split('/').pop() || ime}
                         </SelectItem>
@@ -432,34 +580,6 @@ export default function ScreenMirror() {
                   </div>
                 </div>
               )}
-
-              <Textarea
-                value={passthroughInput}
-                onChange={(e) => setPassthroughInput(e.target.value)}
-                placeholder={t('screenMirror.passthroughPlaceholder')}
-                rows={3}
-                onKeyDown={(e) => { if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') sendPassthroughText(); }}
-              />
-
-              <div className="flex flex-wrap gap-2">
-                <Button variant="primary" onClick={sendPassthroughText} disabled={!passthroughInput}>
-                  <Send size={16} />
-                  {t('screenMirror.sendText')}
-                </Button>
-                <Button onClick={() => sendPassthroughKey(67)}>
-                  <Trash2 size={16} />
-                  {t('screenMirror.backspace')}
-                </Button>
-                <Button onClick={() => sendPassthroughKey(66)}>
-                  <CornerDownLeft size={16} />
-                  {t('screenMirror.enter')}
-                </Button>
-                <Button onClick={() => sendPassthroughKey(62)}>Space</Button>
-                <Button onClick={() => setPassthroughInput('')} disabled={!passthroughInput}>
-                  <Eraser size={16} />
-                  {t('common.clear')}
-                </Button>
-              </div>
             </div>
           )}
         </div>

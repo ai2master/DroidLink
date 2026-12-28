@@ -39,4 +39,6 @@
     <string name="perm_notifications_desc">Dienstbenachrichtigung anzeigen</string>
     <string name="perm_granted">Erteilt</string>
     <string name="perm_grant">Erteilen</string>
+    <string name="ime_restore">Tastatur wiederherstellen</string>
+    <string name="ime_restore_unavailable">Keine andere Tastatur aktiviert</string>
 </resources>

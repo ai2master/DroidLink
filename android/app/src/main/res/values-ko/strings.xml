@@ -39,4 +39,6 @@
     <string name="perm_notifications_desc">서비스 알림 표시</string>
     <string name="perm_granted">허용됨</string>
     <string name="perm_grant">허용</string>
+    <string name="ime_restore">원래 입력기로 복원</string>
+    <string name="ime_restore_unavailable">활성화된 다른 입력기가 없습니다</string>
 </resources>

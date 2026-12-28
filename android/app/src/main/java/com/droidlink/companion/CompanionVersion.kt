@@ -98,5 +98,5 @@ object CompanionVersion {
      *   2. .github/workflows/build.yml → version.txt 中的 protocolVersion 字段
      *      .github/workflows/build.yml → protocolVersion field in version.txt
      */
-    const val PROTOCOL_VERSION = 1
+    const val PROTOCOL_VERSION = 2
 }

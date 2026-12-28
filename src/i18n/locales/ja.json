@@ -392,6 +392,7 @@
     "restoreDefaultIME": "デフォルトIMEに戻す",
     "currentIME": "現在のIME",
     "inputPlaceholder": "日本語、中国語、韓国語、emojiなどのテキストを入力...",
+    "directInputHint": "パソコンの入力メソッドで直接入力（中国語対応）。確定した文字は自動的にスマホへ送信されます。scrcpy ウィンドウ自体は ASCII 入力のみ対応します。",
     "ctrlEnterHint": "ヒント: Ctrl+EnterまたはCmd+Enterで素早く送信",
     "sendText": "テキストを送信",
     "backspace": "バックスペース",
@@ -441,7 +442,18 @@
     "cameraResolution": "解像度（例: 1920x1080）",
     "cameraFps": "FPS（0 = デフォルト）",
     "cameraAspectRatio": "アスペクト比（例: 16:9）",
-    "cameraRequirement": "Android 12+ および scrcpy 2.1+ が必要です"
+    "cameraRequirement": "Android 12+ および scrcpy 2.1+ が必要です",
+    "inputModeHostIme": "PC入力方式で直接入力",
+    "inputModeHostImeDesc": "DroidLink入力方式で中国語・日本語・韓国語・絵文字をPCから入力し、テキストをスマホへ送信します。",
+    "inputModePhoneIme": "スマホ入力方式の候補表示",
+    "inputModePhoneImeDesc": "UHIDでキーをスマホ標準の入力方式へ渡し、変換候補を利用します。PC側の入力方式を英語にしてください。",
+    "inputModeSwitchHint": "実行中の切り替えはミラーを再起動せず即時反映されます。",
+    "inputModeUhidFallback": "UHIDを利用できないためSDKキーボード注入へフォールバックしました。PC入力方式の直接入力のみ利用できます。",
+    "inputModeSwitching": "切り替え中…",
+    "inputModeHostInactive": "ミラーリングを開始するとPC入力方式の直接入力を利用できます。",
+    "openHardKeyboardSettings": "スマホの物理キーボード設定を開く",
+    "inputModeUhidBadge": "UHID（物理キーボード）",
+    "inputModeSdkBadge": "SDKフォールバック"
   },
   "transfer": {
     "title": "転送",

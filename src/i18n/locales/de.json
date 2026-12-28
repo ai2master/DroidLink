@@ -392,6 +392,7 @@
     "restoreDefaultIME": "Standard-IME wiederherstellen",
     "currentIME": "Aktuelle IME",
     "inputPlaceholder": "Geben Sie hier Chinesisch, Japanisch, Koreanisch, Emoji oder beliebigen Text ein...",
+    "directInputHint": "Tippen Sie direkt mit der Eingabemethode Ihres Computers (inkl. Chinesisch); bestätigter Text wird automatisch gesendet. Das scrcpy-Fenster selbst unterstützt nur ASCII.",
     "ctrlEnterHint": "Tipp: Drücken Sie Strg+Eingabe oder Cmd+Eingabe, um schnell zu senden",
     "sendText": "Text senden",
     "backspace": "Rücktaste",
@@ -441,7 +442,18 @@
     "cameraResolution": "Aufloesung (z.B. 1920x1080)",
     "cameraFps": "FPS (0 = Standard)",
     "cameraAspectRatio": "Seitenverhaeltnis (z.B. 16:9)",
-    "cameraRequirement": "Erfordert Android 12+ und scrcpy 2.1+"
+    "cameraRequirement": "Erfordert Android 12+ und scrcpy 2.1+",
+    "inputModeHostIme": "Direkteingabe über Desktop-Tastatur",
+    "inputModeHostImeDesc": "Verwendet die DroidLink-Eingabemethode: Chinesisch, Japanisch, Koreanisch oder Emojis direkt am Desktop tippen und an das Telefon senden.",
+    "inputModePhoneIme": "Telefon-Tastatur mit nativen Vorschlägen",
+    "inputModePhoneImeDesc": "Leitet Tasten per UHID an die Telefon-Tastatur weiter, mit Vorschlägen und Wortvorhersage. Stelle die Desktop-Eingabemethode zuerst auf Englisch.",
+    "inputModeSwitchHint": "Änderungen gelten sofort, ohne die Spiegelung neu zu starten.",
+    "inputModeUhidFallback": "UHID nicht verfügbar; scrcpy ist auf SDK-Tastatureingabe zurückgefallen. Nur die direkte Desktop-Eingabe ist verfügbar.",
+    "inputModeSwitching": "Wird umgeschaltet…",
+    "inputModeHostInactive": "Starte die Spiegelung, um die direkte Desktop-Eingabe zu verwenden.",
+    "openHardKeyboardSettings": "Physische Tastatureinstellungen am Telefon öffnen",
+    "inputModeUhidBadge": "UHID (physische Tastatur)",
+    "inputModeSdkBadge": "SDK-Fallback"
   },
   "transfer": {
     "title": "Übertragung",

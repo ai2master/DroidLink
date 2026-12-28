@@ -47,9 +47,9 @@ DroidLink uses a three-layer version management scheme to solve version confusio
 
 | 文件 / File | 常量 / Constant |
 |---|---|
-| `src-tauri/src/commands/mod.rs` | `pub const PROTOCOL_VERSION: u32 = 1;` |
-| `android/.../CompanionVersion.kt` | `const val PROTOCOL_VERSION = 1` |
-| `.github/workflows/build.yml` | `protocolVersion: 1` (version.txt JSON 中) |
+| `src-tauri/src/commands/mod.rs` | `pub const PROTOCOL_VERSION: u32 = 2;` |
+| `android/.../CompanionVersion.kt` | `const val PROTOCOL_VERSION = 2` |
+| `.github/workflows/build.yml` | `protocolVersion: 2` (version.txt JSON 中) |
 
 **需要递增的场景 / When to increment:**
 
@@ -117,8 +117,8 @@ So CI extracts MAJOR and MINOR from base `"2.0.0"`, uses commit count as third s
 │ 源码 / Source Code                               │
 │                                                   │
 │  tauri.conf.json: "version": "2.0.0" (手动维护)  │
-│  CompanionVersion.kt: PROTOCOL_VERSION = 1       │
-│  commands/mod.rs: PROTOCOL_VERSION = 1           │
+│  CompanionVersion.kt: PROTOCOL_VERSION = 2       │
+│  commands/mod.rs: PROTOCOL_VERSION = 2           │
 └───────────────────────┬─────────────────────────┘
                         │ git push → CI 触发 / CI triggered
                         ▼
@@ -139,7 +139,7 @@ So CI extracts MAJOR and MINOR from base `"2.0.0"`, uses commit count as third s
 │       "version": "2.0.0",                        │
 │       "build": 42,                               │
 │       "versionCode": 42,                         │
-│       "protocolVersion": 1,                      │
+│       "protocolVersion": 2,                      │
 │       "sha": "9d8f3a1"                           │
 │     }                                             │
 └───────────────────────┬─────────────────────────┘
@@ -155,7 +155,7 @@ So CI extracts MAJOR and MINOR from base `"2.0.0"`, uses commit count as third s
 │  Companion APK:                                   │
 │    versionCode: 42                               │
 │    versionName: "2.0.42"                         │
-│    内部 PROTOCOL_VERSION: 1                      │
+│    内部 PROTOCOL_VERSION: 2                      │
 └─────────────────────────────────────────────────┘
 ```
 
@@ -261,9 +261,9 @@ pm list packages com.droidlink.companion
 
 ### 修改了 ADB 通信接口
 
-1. 修改 `src-tauri/src/commands/mod.rs` 中的 `PROTOCOL_VERSION` (如 `1` → `2`)
-2. 修改 `android/.../CompanionVersion.kt` 中的 `PROTOCOL_VERSION` (如 `1` → `2`)
-3. 修改 `.github/workflows/build.yml` 中 version.txt 的 `protocolVersion` (如 `1` → `2`)
+1. 修改 `src-tauri/src/commands/mod.rs` 中的 `PROTOCOL_VERSION` (如 `2` → `3`)
+2. 修改 `android/.../CompanionVersion.kt` 中的 `PROTOCOL_VERSION` (如 `2` → `3`)
+3. 修改 `.github/workflows/build.yml` 中 version.txt 的 `protocolVersion` (如 `2` → `3`)
 4. 提交并推送
 5. 所有使用旧版 Companion 的用户将收到 "需要更新" 提示
 

@@ -39,4 +39,6 @@
     <string name="perm_notifications_desc">Показывать уведомление о работе службы</string>
     <string name="perm_granted">Разрешено</string>
     <string name="perm_grant">Разрешить</string>
+    <string name="ime_restore">Восстановить клавиатуру</string>
+    <string name="ime_restore_unavailable">Нет другой включённой клавиатуры</string>
 </resources>

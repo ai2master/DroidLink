@@ -105,7 +105,7 @@ jobs:
           mkdir -p src-tauri/resources/companion
           mkdir -p src-tauri/resources/adb
           mkdir -p src-tauri/resources/scrcpy
-          echo '{"version":"2.0.0","build":0,"protocolVersion":1,"sha":"test"}' > src-tauri/resources/companion/version.txt
+          echo '{"version":"2.0.0","build":0,"protocolVersion":2,"sha":"test"}' > src-tauri/resources/companion/version.txt
           touch src-tauri/resources/companion/DroidLinkCompanion.apk
           touch src-tauri/resources/adb/.gitkeep
           touch src-tauri/resources/scrcpy/.gitkeep
@@ -145,6 +145,12 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.5'
+
+      # 运行 Android JVM 单元测试 (IME 租约策略)
+      # Run Android JVM unit tests (IME lease policy)
+      - name: Run Android unit tests
+        working-directory: android
+        run: gradle testDebugUnitTest --no-daemon --stacktrace
 
       # 编译 Android Companion APK (debug 模式，仅验证构建)
       # Compile Android Companion APK (debug mode, build verification only)
@@ -348,7 +354,7 @@ jobs:
           mkdir -p src-tauri/resources/scrcpy
           # 创建最小 version.txt (GUI 冒烟测试不需要真实 APK)
           # Create minimal version.txt (GUI smoke test doesn't need real APK)
-          echo '{"version":"2.0.0","build":0,"protocolVersion":1,"sha":"test"}' > src-tauri/resources/companion/version.txt
+          echo '{"version":"2.0.0","build":0,"protocolVersion":2,"sha":"test"}' > src-tauri/resources/companion/version.txt
           # 创建占位文件使 Tauri bundler 不报错
           # Create placeholder files so Tauri bundler doesn't error
           touch src-tauri/resources/companion/DroidLinkCompanion.apk

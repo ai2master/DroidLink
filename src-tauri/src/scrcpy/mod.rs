@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::process::{Child, Command};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -23,28 +23,22 @@ pub enum ScrcpyError {
 
 pub type ScrcpyResult<T> = Result<T, ScrcpyError>;
 
-/// The IME that was active before DroidLink switched it, keyed by device
-/// serial. Restoring this value avoids guessing from the list of enabled IMEs.
-static ORIGINAL_IMES: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
-
-fn original_imes() -> &'static Mutex<HashMap<String, String>> {
-    ORIGINAL_IMES.get_or_init(|| Mutex::new(HashMap::new()))
+/// How scrcpy injects hardware keyboard events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyboardMode {
+    Uhid,
+    Sdk,
 }
 
-/// 输入模式 / Input mode
-/// - DroidLinkIME: 使用 DroidLink 输入法发送完整文本 (适合中日韩等 CJK 输入)
-///   Uses DroidLink IME to send full text (suitable for CJK input)
-/// - KeyboardPassthrough: 传递原始按键事件，相当于实体键盘 (使用手机自带输入法)
-///   Passes raw key events like a physical keyboard (uses phone's native IME)
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
-pub enum InputMode {
-    #[default]
-    DroidLinkIME,
-    KeyboardPassthrough,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScrcpyStartInfo {
+    /// None for OTG mode, where no mirroring keyboard transport is used.
+    pub keyboard_mode: Option<KeyboardMode>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct ScrcpyOptions {
     pub max_size: u32,         // 最大分辨率 (0=不限) / Max dimension (0=no limit)
     pub bit_rate: u32,         // 视频码率 bps / Video bit rate in bps
@@ -201,16 +195,53 @@ impl ScrcpyManager {
         }
     }
 
-    /// 启动 scrcpy 投射
-    /// Start scrcpy mirroring for a specific device
-    pub fn start(&self, serial: &str, options: Option<ScrcpyOptions>) -> ScrcpyResult<()> {
-        let mut instances = self.instances.lock();
-
-        if instances.contains_key(serial) {
-            return Err(ScrcpyError::AlreadyRunning(serial.to_string()));
+    /// 启动 scrcpy 投射，优先 UHID，失败时回退 SDK。
+    /// Start scrcpy mirroring, preferring UHID and falling back to SDK.
+    pub fn start(&self, serial: &str, options: Option<ScrcpyOptions>) -> ScrcpyResult<ScrcpyStartInfo> {
+        let opts = options.unwrap_or_default();
+        if opts.otg_mode {
+            self.start_once(serial, &opts, None)?;
+            return Ok(ScrcpyStartInfo { keyboard_mode: None });
         }
 
-        let opts = options.unwrap_or_default();
+        match self.start_once(serial, &opts, Some(KeyboardMode::Uhid)) {
+            Ok(()) => Ok(ScrcpyStartInfo { keyboard_mode: Some(KeyboardMode::Uhid) }),
+            Err(err @ ScrcpyError::AlreadyRunning(_)) => Err(err),
+            Err(uhid_err) => {
+                log::warn!(
+                    "scrcpy UHID start failed for {} ({}), retrying with SDK keyboard injection",
+                    serial, uhid_err
+                );
+                match self.start_once(serial, &opts, Some(KeyboardMode::Sdk)) {
+                    Ok(()) => Ok(ScrcpyStartInfo { keyboard_mode: Some(KeyboardMode::Sdk) }),
+                    Err(sdk_err) => Err(ScrcpyError::StartFailed(format!(
+                        "scrcpy failed with UHID ({}) and SDK fallback ({})",
+                        uhid_err, sdk_err
+                    ))),
+                }
+            }
+        }
+    }
+
+    fn start_once(
+        &self,
+        serial: &str,
+        opts: &ScrcpyOptions,
+        keyboard_mode: Option<KeyboardMode>,
+    ) -> ScrcpyResult<()> {
+        {
+            let mut instances = self.instances.lock();
+            if let Some(inst) = instances.get_mut(serial) {
+                match inst.child.try_wait() {
+                    Ok(None) => return Err(ScrcpyError::AlreadyRunning(serial.to_string())),
+                    // Stale entry from a process that already exited: clean it up.
+                    Ok(Some(_)) | Err(_) => {
+                        instances.remove(serial);
+                    }
+                }
+            }
+        }
+
         let binary_path = scrcpy_binary_or_error()?;
         let mut cmd = Command::new(&binary_path);
 
@@ -300,8 +331,17 @@ impl ScrcpyManager {
             // OTG mode: pure USB HID input, no screen mirroring
             cmd.arg("--otg");
         }
-        if opts.prefer_text {
-            cmd.arg("--prefer-text");
+        match keyboard_mode {
+            Some(KeyboardMode::Uhid) => {
+                cmd.arg("--keyboard=uhid");
+            }
+            Some(KeyboardMode::Sdk) => {
+                cmd.arg("--keyboard=sdk");
+                if opts.prefer_text {
+                    cmd.arg("--prefer-text");
+                }
+            }
+            None => {}
         }
 
         // ========== 摄像头镜像选项 (scrcpy 2.1+) ==========
@@ -419,14 +459,22 @@ impl ScrcpyManager {
 
         log::info!("scrcpy 已启动 / scrcpy started for device {} (PID: {})", serial, child.id());
 
-        instances.insert(
-            serial.to_string(),
-            ScrcpyInstance {
-                child,
-                serial: serial.to_string(),
-                options: opts,
-            },
-        );
+        {
+            let mut instances = self.instances.lock();
+            if instances.contains_key(serial) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(ScrcpyError::AlreadyRunning(serial.to_string()));
+            }
+            instances.insert(
+                serial.to_string(),
+                ScrcpyInstance {
+                    child,
+                    serial: serial.to_string(),
+                    options: opts.clone(),
+                },
+            );
+        }
 
         Ok(())
     }
@@ -434,8 +482,8 @@ impl ScrcpyManager {
     /// 停止指定设备的 scrcpy
     /// Stop scrcpy for a specific device
     pub fn stop(&self, serial: &str) -> ScrcpyResult<()> {
-        let mut instances = self.instances.lock();
-        if let Some(mut inst) = instances.remove(serial) {
+        let removed = self.instances.lock().remove(serial);
+        if let Some(mut inst) = removed {
             log::info!("停止 scrcpy / Stopping scrcpy for device {}", serial);
             let _ = inst.child.kill();
             let _ = inst.child.wait();
@@ -446,8 +494,9 @@ impl ScrcpyManager {
     /// 停止所有 scrcpy 实例
     /// Stop all scrcpy instances
     pub fn stop_all(&self) {
-        let mut instances = self.instances.lock();
-        for (serial, mut inst) in instances.drain() {
+        let drained: Vec<(String, ScrcpyInstance)> =
+            self.instances.lock().drain().collect();
+        for (serial, mut inst) in drained {
             log::info!("停止 scrcpy / Stopping scrcpy for device {}", serial);
             let _ = inst.child.kill();
             let _ = inst.child.wait();
@@ -458,8 +507,8 @@ impl ScrcpyManager {
     /// Check if scrcpy is running for a device
     pub fn is_running(&self, serial: &str) -> bool {
         let mut instances = self.instances.lock();
-        if let Some(inst) = instances.get_mut(serial) {
-            match inst.child.try_wait() {
+        match instances.get_mut(serial) {
+            Some(inst) => match inst.child.try_wait() {
                 Ok(Some(_)) => {
                     instances.remove(serial);
                     false
@@ -469,9 +518,8 @@ impl ScrcpyManager {
                     instances.remove(serial);
                     false
                 }
-            }
-        } else {
-            false
+            },
+            None => false,
         }
     }
 
@@ -505,7 +553,7 @@ impl ScrcpyManager {
         let mut opts = options.unwrap_or_default();
         opts.record_file = Some(output_path.to_string());
         opts.no_control = true;
-        self.start(serial, Some(opts))
+        self.start(serial, Some(opts)).map(|_| ())
     }
 
     // ========== 输入法模式 A: DroidLink IME (中日韩文本输入) ==========
@@ -522,12 +570,23 @@ impl ScrcpyManager {
     /// 通过 DroidLink IME 发送文本 (支持中日韩等全部 Unicode)
     /// Send text via DroidLink IME (supports all Unicode including CJK)
     pub fn send_text_input(serial: &str, text: &str) -> ScrcpyResult<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        // Binder intent extras and adb shell commands both have practical size
+        // limits. Text input is committed in small chunks by the UI anyway.
+        if text.len() > 64 * 1024 {
+            return Err(ScrcpyError::StartFailed(
+                "Text too long for IME input (max 64 KB)".to_string(),
+            ));
+        }
         let encoded = base64_encode(text.as_bytes());
         let cmd = format!(
-            "am broadcast -a com.droidlink.INPUT_TEXT --es text_b64 '{}' 2>/dev/null",
+            "am broadcast -p com.droidlink.companion -a com.droidlink.INPUT_TEXT --es text_b64 '{}' 2>/dev/null",
             encoded
         );
-        crate::adb::shell(serial, &cmd).map_err(|e| ScrcpyError::StartFailed(e.to_string()))?;
+        crate::adb::shell_fast(serial, &cmd)
+            .map_err(|e| ScrcpyError::StartFailed(e.to_string()))?;
         Ok(())
     }
 
@@ -535,96 +594,33 @@ impl ScrcpyManager {
     /// Send key event via DroidLink IME (Enter, Backspace, etc.)
     pub fn send_key_input(serial: &str, key_code: i32) -> ScrcpyResult<()> {
         let cmd = format!(
-            "am broadcast -a com.droidlink.INPUT_KEY --ei keyCode {} 2>/dev/null",
+            "am broadcast -p com.droidlink.companion -a com.droidlink.INPUT_KEY --ei keyCode {} 2>/dev/null",
             key_code
         );
-        crate::adb::shell(serial, &cmd).map_err(|e| ScrcpyError::StartFailed(e.to_string()))?;
+        crate::adb::shell_fast(serial, &cmd)
+            .map_err(|e| ScrcpyError::StartFailed(e.to_string()))?;
         Ok(())
     }
 
     /// 发送退格键
     /// Send backspace key events
     pub fn send_backspace(serial: &str, count: i32) -> ScrcpyResult<()> {
+        let count = count.max(1);
         let cmd = format!(
-            "am broadcast -a com.droidlink.INPUT_BACKSPACE --ei count {} 2>/dev/null",
+            "am broadcast -p com.droidlink.companion -a com.droidlink.INPUT_BACKSPACE --ei count {} 2>/dev/null",
             count
         );
-        crate::adb::shell(serial, &cmd).map_err(|e| ScrcpyError::StartFailed(e.to_string()))?;
+        crate::adb::shell_fast(serial, &cmd)
+            .map_err(|e| ScrcpyError::StartFailed(e.to_string()))?;
         Ok(())
     }
 
     /// 发送回车键
     /// Send enter key event
     pub fn send_enter(serial: &str) -> ScrcpyResult<()> {
-        let cmd = "am broadcast -a com.droidlink.INPUT_ENTER 2>/dev/null";
-        crate::adb::shell(serial, cmd).map_err(|e| ScrcpyError::StartFailed(e.to_string()))?;
-        Ok(())
-    }
-
-    /// 启用 DroidLink 输入法
-    /// Enable and switch to DroidLink IME
-    pub fn setup_ime(serial: &str) -> ScrcpyResult<String> {
-        let ime_id = "com.droidlink.companion/.ime.DroidLinkIME";
-
-        // Remember the real current IME before switching, but never overwrite it
-        // with DroidLink's own IME on repeated setup calls.
-        if let Ok(current) = crate::adb::shell(serial, "settings get secure default_input_method") {
-            let current = current.trim().trim_matches('"');
-            if !current.is_empty()
-                && current != "null"
-                && current != ime_id
-                && !current.contains("com.droidlink")
-                && is_valid_ime_id(current)
-            {
-                original_imes().lock().insert(serial.to_string(), current.to_string());
-            }
-        }
-
-        let output = crate::adb::shell(serial, "ime list -s 2>/dev/null")
+        let cmd = "am broadcast -p com.droidlink.companion -a com.droidlink.INPUT_ENTER 2>/dev/null";
+        crate::adb::shell_fast(serial, cmd)
             .map_err(|e| ScrcpyError::StartFailed(e.to_string()))?;
-
-        let is_enabled = output.contains(ime_id);
-
-        if !is_enabled {
-            crate::adb::shell(serial, &format!("ime enable {}", ime_id))
-                .map_err(|e| ScrcpyError::StartFailed(e.to_string()))?;
-        }
-
-        crate::adb::shell(serial, &format!("ime set {}", ime_id))
-            .map_err(|e| ScrcpyError::StartFailed(e.to_string()))?;
-
-        Ok(ime_id.to_string())
-    }
-
-    /// 恢复默认输入法
-    /// Restore the default IME
-    pub fn restore_ime(serial: &str) -> ScrcpyResult<()> {
-        let saved = original_imes().lock().remove(serial);
-
-        if let Some(saved) = saved {
-            if is_valid_ime_id(&saved) && !saved.contains("com.droidlink") {
-                match crate::adb::shell(serial, &format!("ime set {}", saved)) {
-                    Ok(_) => return Ok(()),
-                    Err(e) => {
-                        log::warn!("Failed to restore saved IME {} on {}: {}", saved, serial, e);
-                    }
-                }
-            }
-        }
-
-        // Fall back to any non-DroidLink enabled IME when no saved value exists
-        // or restoring it failed (e.g. the IME was uninstalled).
-        let output = crate::adb::shell(serial, "ime list -s 2>/dev/null")
-            .map_err(|e| ScrcpyError::StartFailed(e.to_string()))?;
-
-        for line in output.lines() {
-            let line = line.trim();
-            if !line.is_empty() && !line.contains("com.droidlink") && is_valid_ime_id(line) {
-                crate::adb::shell(serial, &format!("ime set {}", line))
-                    .map_err(|e| ScrcpyError::StartFailed(e.to_string()))?;
-                return Ok(());
-            }
-        }
         Ok(())
     }
 
@@ -646,7 +642,8 @@ impl ScrcpyManager {
     /// Keyboard passthrough: send a single keycode (simulates physical keyboard)
     pub fn passthrough_keyevent(serial: &str, key_code: i32) -> ScrcpyResult<()> {
         let cmd = format!("input keyevent {}", key_code);
-        crate::adb::shell(serial, &cmd).map_err(|e| ScrcpyError::StartFailed(e.to_string()))?;
+        crate::adb::shell_fast(serial, &cmd)
+            .map_err(|e| ScrcpyError::StartFailed(e.to_string()))?;
         Ok(())
     }
 
@@ -654,8 +651,7 @@ impl ScrcpyManager {
     /// Keyboard passthrough: send multiple keycodes (batch)
     pub fn passthrough_keyevents(serial: &str, key_codes: &[i32]) -> ScrcpyResult<()> {
         for &code in key_codes {
-            let cmd = format!("input keyevent {}", code);
-            crate::adb::shell(serial, &cmd).map_err(|e| ScrcpyError::StartFailed(e.to_string()))?;
+            Self::passthrough_keyevent(serial, code)?;
         }
         Ok(())
     }
@@ -673,7 +669,7 @@ impl ScrcpyManager {
     pub fn passthrough_text(serial: &str, text: &str) -> ScrcpyResult<()> {
         // 安全: 限制最大长度 / Security: limit max length
         if text.len() > 1000 {
-            return Err(ScrcpyError::StartFailed("Text too long for passthrough (max 1000 chars)".to_string()));
+            return Err(ScrcpyError::StartFailed("Text too long for passthrough (max 1000 bytes)".to_string()));
         }
 
         // 安全字符白名单: 只有这些字符可以直接传给 `input text`
@@ -700,6 +696,7 @@ impl ScrcpyManager {
         // 将文本分成安全段和非安全字符，批量处理
         // Split text into safe segments and unsafe chars, process in batches
         let mut safe_buf = String::new();
+        let mut bridge_checked: Option<bool> = None;
 
         for ch in text.chars() {
             if is_safe_for_input_text(ch) {
@@ -708,34 +705,41 @@ impl ScrcpyManager {
                 // 先刷出安全缓冲区 / Flush safe buffer first
                 if !safe_buf.is_empty() {
                     let cmd = format!("input text '{}'", safe_buf);
-                    crate::adb::shell(serial, &cmd)
+                    crate::adb::shell_fast(serial, &cmd)
                         .map_err(|e| ScrcpyError::StartFailed(e.to_string()))?;
                     safe_buf.clear();
                 }
 
                 // 处理非安全字符 / Handle unsafe character
                 if let Some(keyevent_cmd) = char_to_keyevent(ch) {
-                    crate::adb::shell(serial, keyevent_cmd)
-                        .map_err(|e| ScrcpyError::StartFailed(e.to_string()))?;
-                } else if (ch as u32) > 127 {
-                    // Unicode 字符通过 DroidLink IME 的 base64 方式发送，更安全
-                    // Unicode chars sent via DroidLink IME's base64 method, safer
-                    let encoded = base64_encode(ch.to_string().as_bytes());
-                    let cmd = format!(
-                        "am broadcast -a com.droidlink.INPUT_TEXT --es text_b64 '{}' 2>/dev/null",
-                        encoded
-                    );
-                    crate::adb::shell(serial, &cmd)
+                    crate::adb::shell_fast(serial, keyevent_cmd)
                         .map_err(|e| ScrcpyError::StartFailed(e.to_string()))?;
                 } else {
-                    // ASCII 特殊字符: 通过 base64 广播发送，避免 shell 注入
-                    // ASCII special chars: send via base64 broadcast to avoid shell injection
+                    // These characters cannot be injected through `input text`.
+                    // The only Unicode-capable path is the DroidLink IME bridge;
+                    // fail loudly instead of dropping text when another IME is active.
+                    let bridge_active = match bridge_checked {
+                        Some(v) => v,
+                        None => {
+                            let active = Self::get_current_ime(serial)
+                                .map(|ime| ime.contains("com.droidlink"))
+                                .unwrap_or(false);
+                            bridge_checked = Some(active);
+                            active
+                        }
+                    };
+                    if !bridge_active {
+                        return Err(ScrcpyError::StartFailed(format!(
+                            "Character '{}' cannot be sent in keyboard passthrough mode. Switch to DroidLink IME input mode.",
+                            ch
+                        )));
+                    }
                     let encoded = base64_encode(ch.to_string().as_bytes());
                     let cmd = format!(
-                        "am broadcast -a com.droidlink.INPUT_TEXT --es text_b64 '{}' 2>/dev/null",
+                        "am broadcast -p com.droidlink.companion -a com.droidlink.INPUT_TEXT --es text_b64 '{}' 2>/dev/null",
                         encoded
                     );
-                    crate::adb::shell(serial, &cmd)
+                    crate::adb::shell_fast(serial, &cmd)
                         .map_err(|e| ScrcpyError::StartFailed(e.to_string()))?;
                 }
             }
@@ -744,7 +748,7 @@ impl ScrcpyManager {
         // 刷出剩余的安全缓冲区 / Flush remaining safe buffer
         if !safe_buf.is_empty() {
             let cmd = format!("input text '{}'", safe_buf);
-            crate::adb::shell(serial, &cmd)
+            crate::adb::shell_fast(serial, &cmd)
                 .map_err(|e| ScrcpyError::StartFailed(e.to_string()))?;
         }
 
@@ -1023,7 +1027,7 @@ pub fn validate_scrcpy_path(path: &str) -> bool {
 /// 验证 Android IME ID 格式，防止 shell 注入
 /// Validate Android IME ID format to prevent shell injection
 /// Valid: com.package.name/.ClassName or com.package.name/com.package.name.ClassName
-fn is_valid_ime_id(ime_id: &str) -> bool {
+pub fn is_valid_ime_id(ime_id: &str) -> bool {
     // IME ID 只能包含 ASCII 字母、数字、点、斜杠、下划线、美元符号（内部类）
     // IME ID can only contain ASCII alphanumeric, dots, slashes, underscores, dollar signs (inner classes)
     if ime_id.is_empty() || ime_id.len() > 256 {

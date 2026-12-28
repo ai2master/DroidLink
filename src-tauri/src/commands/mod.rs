@@ -675,18 +675,56 @@ pub async fn send_folder_to_device(serial: String, local_path: String, remote_pa
 
 #[tauri::command]
 pub async fn start_scrcpy(serial: String, options: Option<Value>, state: State<'_, AppState>) -> Result<(), String> {
-    let opts = options.and_then(|v| serde_json::from_value(v).ok());
-    state.scrcpy_manager.start(&serial, opts).map_err(|e| e.to_string())
+    let opts = match options {
+        Some(v) => Some(
+            serde_json::from_value(v)
+                .map_err(|e| format!("Invalid scrcpy options: {}", e))?,
+        ),
+        None => None,
+    };
+    let info = state.scrcpy_manager.start(&serial, opts).map_err(|e| e.to_string())?;
+    if let Err(err) = state.input_manager.on_scrcpy_started(&serial, info) {
+        let _ = state.scrcpy_manager.stop(&serial);
+        let _ = state.input_manager.on_scrcpy_stopped(&serial);
+        return Err(err);
+    }
+    Ok(())
 }
 
 #[tauri::command]
 pub async fn stop_scrcpy(serial: String, state: State<'_, AppState>) -> Result<(), String> {
-    state.scrcpy_manager.stop(&serial).map_err(|e| e.to_string())
+    let stop_result = state.scrcpy_manager.stop(&serial).map_err(|e| e.to_string());
+    let input_result = state.input_manager.on_scrcpy_stopped(&serial);
+    stop_result.and(input_result)
 }
 
 #[tauri::command]
 pub async fn is_scrcpy_running(serial: String, state: State<'_, AppState>) -> Result<bool, String> {
-    Ok(state.scrcpy_manager.is_running(&serial))
+    let running = state.scrcpy_manager.is_running(&serial);
+    if !running {
+        if let Err(err) = state.input_manager.on_scrcpy_stopped(&serial) {
+            log::warn!("Failed to restore IME after scrcpy exit for {}: {}", serial, err);
+        }
+    }
+    Ok(running)
+}
+
+#[tauri::command]
+pub async fn get_input_state(serial: String, state: State<'_, AppState>) -> Result<Value, String> {
+    let input_state = state.input_manager.get_state(&serial)?;
+    serde_json::to_value(&input_state).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn set_input_mode(serial: String, mode: String, state: State<'_, AppState>) -> Result<Value, String> {
+    let parsed: crate::input::InputMode = mode.parse()?;
+    let input_state = state.input_manager.set_mode(&serial, parsed)?;
+    serde_json::to_value(&input_state).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn open_hard_keyboard_settings(serial: String) -> Result<(), String> {
+    crate::input::InputManager::open_hard_keyboard_settings(&serial)
 }
 
 #[tauri::command]
@@ -715,16 +753,6 @@ pub async fn send_backspace_to_device(serial: String, count: Option<i32>) -> Res
 #[tauri::command]
 pub async fn send_enter_to_device(serial: String) -> Result<(), String> {
     crate::scrcpy::ScrcpyManager::send_enter(&serial).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub async fn setup_droidlink_ime(serial: String) -> Result<String, String> {
-    crate::scrcpy::ScrcpyManager::setup_ime(&serial).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub async fn restore_default_ime(serial: String) -> Result<(), String> {
-    crate::scrcpy::ScrcpyManager::restore_ime(&serial).map_err(|e| e.to_string())
 }
 
 // ========== 键盘直通命令 (使用手机自带输入法) ==========
@@ -1069,7 +1097,7 @@ const COMPANION_PACKAGE: &str = "com.droidlink.companion";
 ///   1. android/.../CompanionVersion.kt → PROTOCOL_VERSION
 ///   2. .github/workflows/build.yml → version.txt 中的 protocolVersion 字段
 ///      .github/workflows/build.yml → protocolVersion field in version.txt
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// =====================================================================
 /// 检查 Companion 应用安装状态、版本和协议兼容性

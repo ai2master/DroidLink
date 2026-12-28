@@ -392,6 +392,7 @@
     "restoreDefaultIME": "Restore Default IME",
     "currentIME": "Current IME",
     "inputPlaceholder": "Type Chinese, Japanese, Korean, emoji or any text here...",
+    "directInputHint": "Type directly with your computer's input method (including Chinese); committed text is sent automatically. The scrcpy window itself only supports ASCII input.",
     "ctrlEnterHint": "Tip: Press Ctrl+Enter or Cmd+Enter to send quickly",
     "sendText": "Send Text",
     "backspace": "Backspace",
@@ -441,7 +442,18 @@
     "cameraResolution": "Resolution (e.g. 1920x1080)",
     "cameraFps": "FPS (0 = default)",
     "cameraAspectRatio": "Aspect Ratio (e.g. 16:9)",
-    "cameraRequirement": "Requires Android 12+ and scrcpy 2.1+"
+    "cameraRequirement": "Requires Android 12+ and scrcpy 2.1+",
+    "inputModeHostIme": "Desktop IME direct input",
+    "inputModeHostImeDesc": "Uses DroidLink IME: type Chinese, Japanese, Korean or emoji directly on the desktop and commit the text to the phone.",
+    "inputModePhoneIme": "Phone IME with native candidates",
+    "inputModePhoneImeDesc": "Passes keystrokes through UHID to the phone's own IME, preserving candidates and suggestions. Set the desktop input method to English first.",
+    "inputModeSwitchHint": "Switching takes effect immediately without restarting mirroring.",
+    "inputModeUhidFallback": "UHID is unavailable; scrcpy fell back to SDK keyboard injection. Only desktop IME direct input is available.",
+    "inputModeSwitching": "Switching…",
+    "inputModeHostInactive": "Start mirroring to use desktop IME direct input.",
+    "openHardKeyboardSettings": "Open phone physical keyboard settings",
+    "inputModeUhidBadge": "UHID (hardware keyboard)",
+    "inputModeSdkBadge": "SDK fallback"
   },
   "transfer": {
     "title": "Transfer",

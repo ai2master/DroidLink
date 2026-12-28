@@ -88,6 +88,19 @@
             </intent-filter>
         </receiver>
 
+        <!-- IME host lease receiver (DUMP-protected ADB shell only) -->
+        <receiver
+            android:name=".ime.ImeLeaseReceiver"
+            android:enabled="true"
+            android:exported="true"
+            android:permission="android.permission.DUMP">
+            <intent-filter>
+                <action android:name="com.droidlink.IME_PREPARE" />
+                <action android:name="com.droidlink.IME_HEARTBEAT" />
+                <action android:name="com.droidlink.IME_CLEAR" />
+            </intent-filter>
+        </receiver>
+
         <!-- DroidLink Input Method Service (enables Chinese/CJK input from desktop via ADB) -->
         <service
             android:name=".ime.DroidLinkIME"

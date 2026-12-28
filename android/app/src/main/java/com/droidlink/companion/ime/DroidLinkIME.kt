@@ -5,14 +5,22 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.Color
+import android.hardware.usb.UsbManager
 import android.inputmethodservice.InputMethodService
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.provider.Settings
 import android.util.Log
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
 import android.view.inputmethod.InputConnection
+import android.view.inputmethod.InputMethodManager
+import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 import com.droidlink.companion.R
 import java.util.Base64
 
@@ -41,16 +49,36 @@ class DroidLinkIME : InputMethodService() {
         private const val ACTION_INPUT_ENTER = "com.droidlink.INPUT_ENTER"
         private const val ACTION_INPUT_CLEAR = "com.droidlink.INPUT_CLEAR"
 
+        private const val WATCHDOG_INTERVAL_MS = 2_000L
+        private const val RESTORE_VERIFY_DELAY_MS = 400L
+
         // Static reference to active InputConnection
         @Volatile
         private var activeIC: InputConnection? = null
     }
 
+    private lateinit var leaseStore: ImeLeaseStore
+    private lateinit var imeManager: InputMethodManager
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var textReceiver: BroadcastReceiver? = null
+    private var systemReceiver: BroadcastReceiver? = null
+    private var restoreTarget: String? = null
+    private var restoreToken: String? = null
+
+    private val leaseWatchdog = object : Runnable {
+        override fun run() {
+            if (leaseStore.shouldRestore(SystemClock.elapsedRealtime())) {
+                restoreOriginalIme(manual = false)
+            }
+            mainHandler.postDelayed(this, WATCHDOG_INTERVAL_MS)
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
         Log.i(TAG, "DroidLink IME created")
+        leaseStore = ImeLeaseStore(applicationContext)
+        imeManager = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
 
         // Register broadcast receiver for text input
         val filter = IntentFilter().apply {
@@ -81,9 +109,52 @@ class DroidLinkIME : InputMethodService() {
             Context.RECEIVER_EXPORTED,
         )
         Log.i(TAG, "Broadcast receiver registered")
+
+        val systemFilter = IntentFilter().apply {
+            addAction(Intent.ACTION_POWER_DISCONNECTED)
+            addAction(UsbManager.ACTION_USB_STATE)
+        }
+        systemReceiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                when (intent?.action) {
+                    Intent.ACTION_POWER_DISCONNECTED -> restoreOnHostGone()
+                    UsbManager.ACTION_USB_STATE -> {
+                        if (!intent.getBooleanExtra(UsbManager.USB_CONNECTED, true)) {
+                            restoreOnHostGone()
+                        }
+                    }
+                }
+            }
+        }
+        registerReceiver(
+            systemReceiver,
+            systemFilter,
+            null,
+            null,
+            Context.RECEIVER_EXPORTED,
+        )
+
+        mainHandler.postDelayed(leaseWatchdog, WATCHDOG_INTERVAL_MS)
     }
 
     override fun onDestroy() {
+        val target = restoreTarget
+        val token = restoreToken
+        if (target != null) {
+            if (currentDefaultIme() == target) {
+                leaseStore.clear(token)
+            } else {
+                verifyRestoreAfterDestroy(target, token)
+            }
+        }
+        restoreTarget = null
+        restoreToken = null
+        mainHandler.removeCallbacksAndMessages(null)
+        try {
+            systemReceiver?.let { unregisterReceiver(it) }
+        } catch (e: Exception) {
+            Log.e(TAG, "Error unregistering system receiver", e)
+        }
         super.onDestroy()
         try {
             textReceiver?.let { unregisterReceiver(it) }
@@ -93,6 +164,8 @@ class DroidLinkIME : InputMethodService() {
         activeIC = null
         Log.i(TAG, "DroidLink IME destroyed")
     }
+
+    override fun onEvaluateInputViewShown(): Boolean = true
 
     override fun onCreateInputView(): View {
         // Create a minimal banner view showing IME is active
@@ -121,10 +194,115 @@ class DroidLinkIME : InputMethodService() {
             gravity = Gravity.CENTER
         }
 
+        val restoreButton = Button(this).apply {
+            text = getString(R.string.ime_restore)
+            textSize = 12f
+            setOnClickListener { restoreOriginalIme(manual = true) }
+        }
+
         layout.addView(titleText)
         layout.addView(hintText)
+        layout.addView(restoreButton)
 
         return layout
+    }
+
+    private fun currentDefaultIme(): String? {
+        return ImeLeasePolicy.normalizeImeId(
+            Settings.Secure.getString(contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD)
+        )
+    }
+
+    private fun restoreOnHostGone() {
+        if (leaseStore.isActive()) {
+            restoreOriginalIme(manual = false)
+        }
+    }
+
+    private fun restoreOriginalIme(manual: Boolean) {
+        if (!leaseStore.isActive()) {
+            if (manual) Toast.makeText(this, R.string.ime_restore_unavailable, Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (restoreTarget != null) return
+
+        val candidates = imeManager.enabledInputMethodList.map { it.id }
+        val target = ImeLeasePolicy.chooseRestoreIme(candidates, leaseStore.originalIme())
+        if (target == null) {
+            Log.w(TAG, "No alternative enabled IME available for restore")
+            if (manual) Toast.makeText(this, R.string.ime_restore_unavailable, Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        restoreTarget = target
+        restoreToken = leaseStore.token()
+        try {
+            switchInputMethod(target)
+        } catch (e: Exception) {
+            restoreTarget = null
+            restoreToken = null
+            Log.e(TAG, "Failed to request IME switch to $target", e)
+            return
+        }
+
+        mainHandler.postDelayed({
+            val pending = restoreTarget
+            val pendingToken = restoreToken
+            if (pending != null && currentDefaultIme() == pending) {
+                leaseStore.clear(pendingToken)
+                Log.i(TAG, "Restored original IME: $pending")
+            } else {
+                Log.w(TAG, "IME restore not confirmed yet: target=${pending ?: "none"}")
+            }
+            restoreTarget = null
+            restoreToken = null
+        }, RESTORE_VERIFY_DELAY_MS)
+    }
+
+    private fun verifyRestoreAfterDestroy(target: String, token: String?) {
+        val appContext = applicationContext
+        Thread {
+            try {
+                Thread.sleep(RESTORE_VERIFY_DELAY_MS)
+                val current = Settings.Secure.getString(
+                    appContext.contentResolver,
+                    Settings.Secure.DEFAULT_INPUT_METHOD,
+                )
+                if (ImeLeasePolicy.normalizeImeId(current) == target) {
+                    ImeLeaseStore(appContext).clear(token)
+                    Log.i(TAG, "Restored original IME after service destroy: $target")
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to verify IME restore after destroy", e)
+            }
+        }.start()
+    }
+
+    private fun isDirectTextEvent(event: KeyEvent): Boolean {
+        if (event.action != KeyEvent.ACTION_DOWN) return false
+        if (event.isCtrlPressed || event.isAltPressed || event.isMetaPressed) return false
+        return event.unicodeChar in 0x20..0x7E
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (isDirectTextEvent(event)) {
+            val ic = currentInputConnection ?: activeIC
+            if (ic != null) {
+                ic.commitText(event.unicodeChar.toChar().toString(), 1)
+                return true
+            }
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_UP &&
+            !event.isCtrlPressed && !event.isAltPressed && !event.isMetaPressed &&
+            event.unicodeChar in 0x20..0x7E
+        ) {
+            return true
+        }
+        return super.onKeyUp(keyCode, event)
     }
 
     override fun onStartInput(attribute: android.view.inputmethod.EditorInfo?, restarting: Boolean) {

@@ -39,4 +39,6 @@
     <string name="perm_notifications_desc">サービス通知の表示</string>
     <string name="perm_granted">許可済み</string>
     <string name="perm_grant">許可</string>
+    <string name="ime_restore">元の入力方法に戻す</string>
+    <string name="ime_restore_unavailable">他の入力方法が有効になっていません</string>
 </resources>

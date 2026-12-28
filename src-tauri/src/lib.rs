@@ -12,6 +12,7 @@ pub mod clipboard;
 pub mod commands;
 pub mod db;
 pub mod filemanager;
+pub mod input;
 pub mod scrcpy;
 pub mod sync;
 pub mod transfer;
@@ -81,6 +82,7 @@ pub mod app_state {
         pub version_manager: Arc<VersionManager>,
         pub clipboard_bridge: Arc<ClipboardBridge>,
         pub scrcpy_manager: Arc<ScrcpyManager>,
+        pub input_manager: Arc<input::InputManager>,
         pub folder_sync: Arc<FolderSync>,
         pub device_monitor: Arc<DeviceMonitor>,
     }
@@ -246,6 +248,10 @@ pub fn run() {
             // Initialize scrcpy manager
             let scrcpy_manager = Arc::new(ScrcpyManager::new());
 
+            // 初始化输入模式与 IME 租约管理器
+            // Initialize input mode and IME lease manager
+            let input_manager = Arc::new(input::InputManager::new(db.clone()));
+
             // 初始化文件夹同步
             // Initialize folder sync
             let mut folder_sync_inner = FolderSync::new(db.clone());
@@ -275,6 +281,7 @@ pub fn run() {
             let fs_for_recovery = folder_sync.clone();
             let fs_for_auto = folder_sync.clone();
             let db_for_events = db.clone();
+            let input_for_events = input_manager.clone();
 
             std::thread::spawn(move || {
                 loop {
@@ -448,6 +455,7 @@ pub fn run() {
                                         let _ = app_handle.emit("device-disconnected", &serial);
                                         se.stop_sync(&serial);
                                         fs_for_auto.stop_auto_sync(&serial);
+                                        input_for_events.on_device_disconnected(&serial);
                                     }
                                 }
                             }
@@ -513,6 +521,7 @@ pub fn run() {
                 version_manager,
                 clipboard_bridge,
                 scrcpy_manager,
+                input_manager,
                 folder_sync,
                 device_monitor,
             };
@@ -590,8 +599,10 @@ pub fn run() {
             commands::send_key_to_device,
             commands::send_backspace_to_device,
             commands::send_enter_to_device,
-            commands::setup_droidlink_ime,
-            commands::restore_default_ime,
+            // 输入模式与 IME 租约 / Input mode and IME lease
+            commands::get_input_state,
+            commands::set_input_mode,
+            commands::open_hard_keyboard_settings,
             // 键盘直通命令 (手机自带输入法) / Keyboard passthrough commands (native IME)
             commands::passthrough_keyevent,
             commands::passthrough_text,

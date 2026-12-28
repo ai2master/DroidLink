@@ -254,7 +254,7 @@ jobs:
       #     "version": "2.0.0",        ── 基础语义版本 / base semantic version
       #     "build": 42,               ── CI 构建号 = git commit count
       #     "versionCode": 42,         ── Android versionCode (与 build 相同)
-      #     "protocolVersion": 1,      ── 协议版本号 (见下方重要说明)
+      #     "protocolVersion": 2,      ── 协议版本号 (见下方重要说明)
       #                                   Protocol version (see important note below)
       #     "sha": "9d8f3a1"           ── git commit 短 SHA
       #   }
@@ -285,7 +285,7 @@ jobs:
               version: '${{ env.BASE_VERSION }}',
               build: parseInt('${{ env.BUILD_NUMBER }}', 10),
               versionCode: parseInt('${{ env.BUILD_NUMBER }}', 10),
-              protocolVersion: 1, // Must match PROTOCOL_VERSION in commands/mod.rs and CompanionVersion.kt
+              protocolVersion: 2, // Must match PROTOCOL_VERSION in commands/mod.rs and CompanionVersion.kt
               sha: '${{ env.SHORT_SHA }}'
             };
             fs.writeFileSync('../src-tauri/resources/companion/version.txt', JSON.stringify(info, null, 2) + '\n');

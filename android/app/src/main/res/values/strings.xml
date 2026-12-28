@@ -40,4 +40,6 @@
     <string name="perm_notifications_desc">显示服务运行通知</string>
     <string name="perm_granted">已授权</string>
     <string name="perm_grant">授权</string>
+    <string name="ime_restore">恢复原输入法</string>
+    <string name="ime_restore_unavailable">没有其他已启用的输入法</string>
 </resources>

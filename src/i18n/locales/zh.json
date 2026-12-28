@@ -392,6 +392,7 @@
     "restoreDefaultIME": "恢复默认输入法",
     "currentIME": "当前输入法",
     "inputPlaceholder": "在此输入中文、日文、韩文、emoji 等任何文本...",
+    "directInputHint": "直接用本机电脑输入法输入（支持中文），上屏文字会自动发送到手机。注意：scrcpy 窗口本身仅支持 ASCII 键盘输入，这是上游 scrcpy 的限制。",
     "ctrlEnterHint": "提示: 按 Ctrl+Enter 或 Cmd+Enter 快速发送",
     "sendText": "发送文本",
     "backspace": "退格",
@@ -441,7 +442,18 @@
     "cameraResolution": "分辨率（如 1920x1080）",
     "cameraFps": "FPS（0 = 默认）",
     "cameraAspectRatio": "宽高比（如 16:9）",
-    "cameraRequirement": "需要 Android 12+ 和 scrcpy 2.1+"
+    "cameraRequirement": "需要 Android 12+ 和 scrcpy 2.1+",
+    "inputModeHostIme": "电脑输入法直输",
+    "inputModeHostImeDesc": "使用 DroidLink 输入法：在电脑上直接输入中文、日文、韩文或 Emoji，文本会提交到手机。",
+    "inputModePhoneIme": "手机输入法原生候选",
+    "inputModePhoneImeDesc": "通过 UHID 把按键交给手机自带输入法，支持候选词和联想。请先把电脑输入法切到英文。",
+    "inputModeSwitchHint": "运行中切换会立即生效，无需重启投屏。",
+    "inputModeUhidFallback": "UHID 不可用，已回退到 SDK 键盘注入；此时仅支持电脑输入法直输。",
+    "inputModeSwitching": "正在切换…",
+    "inputModeHostInactive": "开始投屏后即可使用电脑输入法直输。",
+    "openHardKeyboardSettings": "打开手机实体键盘设置",
+    "inputModeUhidBadge": "UHID（实体键盘）",
+    "inputModeSdkBadge": "SDK 回退"
   },
   "transfer": {
     "title": "传输",

@@ -39,4 +39,6 @@
     <string name="perm_notifications_desc">عرض إشعار الخدمة</string>
     <string name="perm_granted">ممنوح</string>
     <string name="perm_grant">منح</string>
+    <string name="ime_restore">استعادة لوحة المفاتيح</string>
+    <string name="ime_restore_unavailable">لا توجد لوحة مفاتيح أخرى مفعّلة</string>
 </resources>

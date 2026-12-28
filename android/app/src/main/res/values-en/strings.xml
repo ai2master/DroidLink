@@ -39,4 +39,6 @@
     <string name="perm_notifications_desc">Show service notification</string>
     <string name="perm_granted">Granted</string>
     <string name="perm_grant">Grant</string>
+    <string name="ime_restore">Restore keyboard</string>
+    <string name="ime_restore_unavailable">No other keyboard is enabled</string>
 </resources>

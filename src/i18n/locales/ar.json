@@ -392,6 +392,7 @@
     "restoreDefaultIME": "استعادة IME الافتراضي",
     "currentIME": "IME الحالي",
     "inputPlaceholder": "اكتب الصينية، اليابانية، الكورية، الرموز التعبيرية أو أي نص هنا...",
+    "directInputHint": "اكتب مباشرة باستخدام طريقة الإدخال في جهازك (بما في ذلك الصينية)؛ يُرسل النص المؤكد تلقائيًا. نافذة scrcpy نفسها تدعم ASCII فقط.",
     "ctrlEnterHint": "نصيحة: اضغط Ctrl+Enter أو Cmd+Enter للإرسال بسرعة",
     "sendText": "إرسال النص",
     "backspace": "مسافة للخلف",
@@ -441,7 +442,18 @@
     "cameraResolution": "الدقة (مثال: 1920x1080)",
     "cameraFps": "FPS (0 = افتراضي)",
     "cameraAspectRatio": "نسبة العرض (مثال: 16:9)",
-    "cameraRequirement": "يتطلب Android 12+ و scrcpy 2.1+"
+    "cameraRequirement": "يتطلب Android 12+ و scrcpy 2.1+",
+    "inputModeHostIme": "الإدخال المباشر بلوحة الكمبيوتر",
+    "inputModeHostImeDesc": "يستخدم DroidLink IME: اكتب الصينية أو اليابانية أو الكورية أو الرموز التعبيرية من الكمبيوتر ثم أرسلها إلى الهاتف.",
+    "inputModePhoneIme": "لوحة مفاتيح الهاتف مع الاقتراحات",
+    "inputModePhoneImeDesc": "يمرر ضغطات المفاتيح عبر UHID إلى لوحة مفاتيح الهاتف مع الاقتراحات والتنبؤ. اضبط لوحة مفاتيح الكمبيوتر على الإنجليزية أولاً.",
+    "inputModeSwitchHint": "يُطبَّق التبديل فوراً دون إعادة تشغيل العرض.",
+    "inputModeUhidFallback": "UHID غير متاح؛ تراجع scrcpy إلى إدخال SDK. الإدخال المباشر من الكمبيوتر فقط متاح.",
+    "inputModeSwitching": "جارٍ التبديل…",
+    "inputModeHostInactive": "ابدأ العرض لاستخدام الإدخال المباشر من الكمبيوتر.",
+    "openHardKeyboardSettings": "فتح إعدادات لوحة المفاتيح الفعلية في الهاتف",
+    "inputModeUhidBadge": "UHID (لوحة مفاتيح فعلية)",
+    "inputModeSdkBadge": "تراجع SDK"
   },
   "transfer": {
     "title": "النقل",
