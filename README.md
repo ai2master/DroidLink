@@ -1,5 +1,7 @@
 # DroidLink
 
+[![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/ai2master/DroidLink)
+
 **Open-source Android phone manager for desktop. USB-first, privacy-first.**
 
 DroidLink is a cross-platform desktop application that manages Android devices over USB via ADB. No cloud accounts, no network required — your data stays between your phone and your computer.
