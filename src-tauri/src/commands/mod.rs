@@ -695,7 +695,8 @@ pub async fn start_scrcpy(serial: String, options: Option<Value>, state: State<'
 pub async fn stop_scrcpy(serial: String, state: State<'_, AppState>) -> Result<(), String> {
     let stop_result = state.scrcpy_manager.stop(&serial).map_err(|e| e.to_string());
     let input_result = state.input_manager.on_scrcpy_stopped(&serial);
-    stop_result.and(input_result)
+    stop_result?;
+    input_result.map(|_| ())
 }
 
 #[tauri::command]

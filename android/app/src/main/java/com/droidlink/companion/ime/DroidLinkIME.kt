@@ -5,7 +5,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.Color
-import android.hardware.usb.UsbManager
 import android.inputmethodservice.InputMethodService
 import android.os.Handler
 import android.os.Looper
@@ -49,6 +48,8 @@ class DroidLinkIME : InputMethodService() {
         private const val ACTION_INPUT_ENTER = "com.droidlink.INPUT_ENTER"
         private const val ACTION_INPUT_CLEAR = "com.droidlink.INPUT_CLEAR"
 
+        private const val ACTION_USB_STATE = "android.hardware.usb.action.USB_STATE"
+        private const val EXTRA_USB_CONNECTED = "connected"
         private const val WATCHDOG_INTERVAL_MS = 2_000L
         private const val RESTORE_VERIFY_DELAY_MS = 400L
 
@@ -112,14 +113,14 @@ class DroidLinkIME : InputMethodService() {
 
         val systemFilter = IntentFilter().apply {
             addAction(Intent.ACTION_POWER_DISCONNECTED)
-            addAction(UsbManager.ACTION_USB_STATE)
+            addAction(ACTION_USB_STATE)
         }
         systemReceiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
                 when (intent?.action) {
                     Intent.ACTION_POWER_DISCONNECTED -> restoreOnHostGone()
-                    UsbManager.ACTION_USB_STATE -> {
-                        if (!intent.getBooleanExtra(UsbManager.USB_CONNECTED, true)) {
+                    ACTION_USB_STATE -> {
+                        if (intent?.getBooleanExtra(EXTRA_USB_CONNECTED, true) == false) {
                             restoreOnHostGone()
                         }
                     }
