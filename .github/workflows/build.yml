@@ -376,7 +376,9 @@ jobs:
 
           mkdir -p /tmp/scrcpy-release
           if [ "${{ matrix.target }}" == "windows" ]; then
-            unzip -q "/tmp/${ARCHIVE}" -d /tmp/scrcpy-release
+            WIN_ARCHIVE="$(cygpath -w "/tmp/${ARCHIVE}")"
+            WIN_RELEASE_DIR="$(cygpath -w /tmp/scrcpy-release)"
+            powershell.exe -NoProfile -Command "Expand-Archive -LiteralPath '${WIN_ARCHIVE}' -DestinationPath '${WIN_RELEASE_DIR}' -Force"
             cp "/tmp/scrcpy-release/scrcpy-win64-v${SCRCPY_VERSION}/scrcpy.exe" src-tauri/resources/scrcpy/
             cp "/tmp/scrcpy-release/scrcpy-win64-v${SCRCPY_VERSION}/scrcpy-server" src-tauri/resources/scrcpy/
             for dll in "/tmp/scrcpy-release/scrcpy-win64-v${SCRCPY_VERSION}"/*.dll; do
