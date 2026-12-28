@@ -45,7 +45,7 @@ jobs:
             target: linux
           - platform: windows-2022
             target: windows
-          - platform: xcode-27
+          - platform: macos-15-intel
             target: macos
 
     runs-on: ${{ matrix.platform }}
@@ -67,6 +67,10 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - name: Add macOS arm64 Rust target
+        if: matrix.target == 'macos'
+        run: rustup target add aarch64-apple-darwin
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
@@ -353,13 +357,8 @@ jobs:
             ARCHIVE="scrcpy-linux-x86_64-v${SCRCPY_VERSION}.tar.gz"
             EXPECTED_SHA256="9f969d30cc574816077edecda65719c1c70b0aee1df1ba5fa00779ac07b8fd6e"
           elif [ "${{ matrix.target }}" == "macos" ]; then
-            if [ "$(uname -m)" == "arm64" ]; then
-              ARCHIVE="scrcpy-macos-aarch64-v${SCRCPY_VERSION}.tar.gz"
-              EXPECTED_SHA256="33611e51977a8289e2e124b220f727895181ef2eb9060e0987a4dc2db9cf0d6b"
-            else
-              ARCHIVE="scrcpy-macos-x86_64-v${SCRCPY_VERSION}.tar.gz"
-              EXPECTED_SHA256="31a5467a9e907f162b093267cbbab1276b15c6e709c2ea8159566a8d165beb50"
-            fi
+            ARCHIVE="scrcpy-macos-aarch64-v${SCRCPY_VERSION}.tar.gz"
+            EXPECTED_SHA256="33611e51977a8289e2e124b220f727895181ef2eb9060e0987a4dc2db9cf0d6b"
           elif [ "${{ matrix.target }}" == "windows" ]; then
             ARCHIVE="scrcpy-win64-v${SCRCPY_VERSION}.zip"
             EXPECTED_SHA256="b12a2c4ee8be317422451fc7dcf8ee20a71b5ea7ef9ad73ddd825a25316227a5"
@@ -399,6 +398,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tauriScript: npx tauri
+          args: ${{ matrix.target == 'macos' && '--target aarch64-apple-darwin' || '' }}
 
       # 将各平台 bundle 汇总为扁平目录，避免 upload-artifact 保留 dmg/msi/nsis 子目录，
       # 导致 release job 的顶层 find 漏掉 macOS/Windows 资产。
@@ -408,7 +408,12 @@ jobs:
         shell: bash
         run: |
           mkdir -p release-artifacts
-          find src-tauri/target/release/bundle -type f \( -name "*.deb" -o -name "*.rpm" -o -name "*.AppImage" -o -name "*.msi" -o -name "*.exe" -o -name "*.dmg" \) -print0 \
+          if [ "${{ matrix.target }}" == "macos" ]; then
+            BUNDLE_DIR="src-tauri/target/aarch64-apple-darwin/release/bundle"
+          else
+            BUNDLE_DIR="src-tauri/target/release/bundle"
+          fi
+          find "$BUNDLE_DIR" -type f \( -name "*.deb" -o -name "*.rpm" -o -name "*.AppImage" -o -name "*.msi" -o -name "*.exe" -o -name "*.dmg" \) -print0 \
             | while IFS= read -r -d '' file; do
                 cp "$file" release-artifacts/
               done
